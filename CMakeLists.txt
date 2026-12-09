@@ -15,6 +15,15 @@ if(CACHE{CMAKE_BUILD_TYPE})
   set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS Debug Release MinSizeRel RelWithDebInfo)
 endif(CACHE{CMAKE_BUILD_TYPE})
 
+if(NOT WASI AND "${CMAKE_SYSTEM_NAME}" STREQUAL "WASI")
+  set(WASI 1) # the wasi-sdk toolchain only sets CMAKE_SYSTEM_NAME
+endif(NOT WASI AND "${CMAKE_SYSTEM_NAME}" STREQUAL "WASI")
+if("${CMAKE_C_COMPILER}" MATCHES "wasicc$")
+  # wasienv wraps clang and injects its own stubs (signal, getpid, pthread, dlfcn, ...) in place of the wasi-libc emulation
+  set(WASIENV 1)
+  set(WASI 1)
+endif("${CMAKE_C_COMPILER}" MATCHES "wasicc$")
+
 option(BUILD_STATIC_LIBS "Build libquickjs.a" ON)
 
 option(CONFIG_ATOMICS "Enable atomics" ON)
@@ -26,6 +35,14 @@ if(WASI OR EMSCRIPTEN)
     # that quickjs-libc.c needs (fork, dlopen, popen, socket calls, ...) and that a bare .wasm module has no way to
     # satisfy on its own.
     set(CMAKE_EXECUTABLE_SUFFIX ".wasm")
+    set(CMAKE_SKIP_RPATH TRUE) # wasm-ld has no -rpath
+    # signal(), getpid() and clock() come from the wasi-libc emulation libraries
+    if(NOT WASIENV)
+      add_definitions(-D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -D_WASI_EMULATED_PROCESS_CLOCKS)
+      link_libraries(wasi-emulated-signal wasi-emulated-getpid wasi-emulated-process-clocks)
+    else(NOT WASIENV)
+      link_libraries(wasi-emulated-signal)
+    endif(NOT WASIENV)
   endif(WASI)
   option(CONFIG_WORKER "Enable Worker" OFF)
   option(CONFIG_DLFCN "Enable dlfcn module loader" OFF)
@@ -34,11 +51,28 @@ else(WASI OR EMSCRIPTEN)
   option(CONFIG_DLFCN "Enable dlfcn module loader" ON)
 endif(WASI OR EMSCRIPTEN)
 
-option(QUICKJS_DEBUGGER "Enable the debugger (quickjs-debugger*.c and its hooks in quickjs.c)" ON)
+if(WASI)
+  # wasi-libc has no sockets, which the debugger transport needs
+  option(QUICKJS_DEBUGGER "Enable the debugger (quickjs-debugger*.c and its hooks in quickjs.c)" OFF)
+else(WASI)
+  option(QUICKJS_DEBUGGER "Enable the debugger (quickjs-debugger*.c and its hooks in quickjs.c)" ON)
+endif(WASI)
 
 if(CONFIG_WORKER)
   set(USE_WORKER "${CONFIG_WORKER}")
 endif(CONFIG_WORKER)
+
+if(NOT CONFIG_WORKER)
+  add_definitions(-DCONFIG_NO_WORKER)
+endif(NOT CONFIG_WORKER)
+if(NOT CONFIG_ATOMICS)
+  add_definitions(-DCONFIG_NO_ATOMICS)
+endif(NOT CONFIG_ATOMICS)
+if(WASIENV)
+  # the wasienv stub pthread.h has no usable static mutex initializer
+  set(CONFIG_ATOMICS OFF CACHE BOOL "Enable atomics" FORCE)
+  add_definitions(-DCONFIG_NO_ATOMICS)
+endif(WASIENV)
 
 if(EMSCRIPTEN)
   option(EMSCRIPTEN_ALLOW_MEMORY_GROWTH "Allow the wasm heap to grow at runtime" ON)
@@ -605,6 +639,65 @@ if(ENABLE_LTO)
   set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -flto")
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -flto")
 endif(ENABLE_LTO)
+
+# CONFIG_* switches mirroring the Makefile. CONFIG_PREFIX is CMAKE_INSTALL_PREFIX and CONFIG_SHARED_LIBS is
+# BUILD_SHARED_LIBS; CONFIG_WIN32/DARWIN/FREEBSD are derived from the target platform.
+option(CONFIG_WERROR "Consider warnings as errors (for development)" OFF)
+option(CONFIG_M32 "Force 32 bit build on x86_64" OFF)
+option(CONFIG_COSMO "Cosmopolitan build (use with the cosmocc toolchain)" OFF)
+option(CONFIG_PROFILE "Use the gprof profiler" OFF)
+option(CONFIG_ASAN "Use address sanitizer" OFF)
+option(CONFIG_MSAN "Use memory sanitizer" OFF)
+option(CONFIG_UBSAN "Use UB sanitizer" OFF)
+option(CONFIG_TSAN "Use thread sanitizer" OFF)
+
+if(WIN32 OR MINGW OR MSYS OR CYGWIN)
+  set(CONFIG_WIN32 TRUE)
+endif(WIN32 OR MINGW OR MSYS OR CYGWIN)
+if(APPLE)
+  set(CONFIG_DARWIN TRUE)
+endif(APPLE)
+if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+  set(CONFIG_FREEBSD TRUE)
+  set(CONFIG_LTO FALSE)
+endif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+
+if(CONFIG_COSMO)
+  set(CONFIG_LTO FALSE)
+  set(ENABLE_LTO FALSE)
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -s") # better to strip by default
+endif(CONFIG_COSMO)
+
+add_compile_options(-fwrapv) # ensure that signed overflows behave as expected
+
+if(CONFIG_M32)
+  add_compile_options(-msse2 -mfpmath=sse) # use SSE math for correct FP rounding
+  if(NOT CONFIG_WIN32)
+    add_compile_options(-m32)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -m32")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -m32")
+  endif(NOT CONFIG_WIN32)
+endif(CONFIG_M32)
+
+if(CONFIG_WERROR)
+  add_compile_options(-Werror)
+endif(CONFIG_WERROR)
+
+if(CONFIG_PROFILE)
+  add_compile_options(-p)
+  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -p")
+endif(CONFIG_PROFILE)
+
+foreach(san ASAN:address MSAN:memory UBSAN:undefined TSAN:thread)
+  string(REPLACE ":" ";" san "${san}")
+  list(GET san 0 san_opt)
+  list(GET san 1 san_name)
+  if(CONFIG_${san_opt})
+    add_compile_options(-fsanitize=${san_name} -fno-omit-frame-pointer)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=${san_name} -fno-omit-frame-pointer")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=${san_name} -fno-omit-frame-pointer")
+  endif(CONFIG_${san_opt})
+endforeach(san)
 
 if(WASI OR WASM)
   set(SIZEOF_SIGHANDLER_T 4)

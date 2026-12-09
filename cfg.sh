@@ -462,7 +462,7 @@ cfg-emscripten() {
   LDFLAGS="-sWASM=1 -sLLD_REPORT_UNDEFINED" \
   CFLAGS="-sUSE_PTHREADS=0 -DEMSCRIPTEN=1" \
   CXXFLAGS="-sUSE_PTHREADS=0 -DEMSCRIPTEN=1" \
-  TOOLCHAIN="${EMSCRIPTEN:=dirname $(which emcc)}/cmake/Modules/Platform/Emscripten.cmake" \
+  TOOLCHAIN="${EMSCRIPTEN:=$(dirname $(which emcc))}/cmake/Modules/Platform/Emscripten.cmake" \
   builddir=build/emscripten \
   cfg \
     -DCMAKE_EXE_LINKER_FLAGS="-s WASM=1 -sEXPORTED_RUNTIME_METHODS=['callMain'] -sINVOKE_RUN=0" \

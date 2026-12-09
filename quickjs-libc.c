@@ -42,10 +42,12 @@
 #include <conio.h>
 #include <utime.h>
 #else
+#if !defined(__wasi__)
 #include <dlfcn.h>
 #include <termios.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
+#endif
 #include <poll.h>
 
 #if defined(__FreeBSD__)
@@ -65,8 +67,28 @@ typedef sig_t sighandler_t;
 
 #endif
 
+#if defined(__wasi__)
+/* wasi-libc has no processes, popen or signals delivery: stub them out */
+#define tmpfile() ((FILE *)(errno = ENOSYS, NULL))
+#define popen(cmd, mode) ((FILE *)(errno = ENOSYS, NULL))
+#define pclose(f) (errno = ENOSYS, -1)
+#define fork() (errno = ENOSYS, -1)
+#define pipe(fds) (errno = ENOSYS, -1)
+#define utimes(path, tv) (errno = ENOSYS, -1)
+#define execve(path, argv, envp) (errno = ENOSYS, -1)
+#define waitpid(pid, status, options) (errno = ENOSYS, -1)
+#define kill(pid, sig) (errno = ENOSYS, -1)
+#define setuid(id) (errno = ENOSYS, -1)
+#define setgid(id) (errno = ENOSYS, -1)
+#define WIFEXITED(s) 0
+#define WEXITSTATUS(s) 0
+#define WIFSIGNALED(s) 0
+#define WTERMSIG(s) 0
+#define WNOHANG 1
+#endif
+
 /* enable the os.Worker API. It relies on POSIX threads */
-#ifndef USE_WORKER
+#if !defined(USE_WORKER) && !defined(CONFIG_NO_WORKER)
 #define USE_WORKER 1
 #endif
 
@@ -1880,6 +1902,19 @@ static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
         handle = (HANDLE)_get_osfhandle(1); /* corresponding output */
         SetConsoleMode(handle, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | __ENABLE_VIRTUAL_TERMINAL_PROCESSING);
     }
+    return JS_UNDEFINED;
+}
+#elif defined(__wasi__)
+/* wasi-libc has no termios */
+static JSValue js_os_ttyGetWinSize(JSContext *ctx, JSValueConst this_val,
+                                   int argc, JSValueConst *argv)
+{
+    return JS_NULL;
+}
+
+static JSValue js_os_ttySetRaw(JSContext *ctx, JSValueConst this_val,
+                               int argc, JSValueConst *argv)
+{
     return JS_UNDEFINED;
 }
 #else
