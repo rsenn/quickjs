@@ -76,11 +76,11 @@
 
 /* define to include Atomics.* operations which depend on the OS
    threads */
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && !defined(CONFIG_NO_ATOMICS)
 #define CONFIG_ATOMICS
 #endif
 
-#if !defined(__EMSCRIPTEN__)
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
 /* enable stack limitation */
 #define CONFIG_STACK_CHECK
 #endif
@@ -2146,7 +2146,7 @@ static size_t js_def_malloc_usable_size(const void *ptr)
     return malloc_size(ptr);
 #elif defined(_WIN32)
     return _msize((void *)ptr);
-#elif defined(__EMSCRIPTEN__) || defined(__dietlibc__) || (defined(HAVE_QUICKJS_CONFIG_H) && !defined(HAVE_MALLOC_USABLE_SIZE))
+#elif defined(__EMSCRIPTEN__) || defined(__wasi__) || defined(__dietlibc__) || (defined(HAVE_QUICKJS_CONFIG_H) && !defined(HAVE_MALLOC_USABLE_SIZE))
     return 0;
 #elif defined(__linux__) || defined(__GLIBC__)
     return malloc_usable_size((void *)ptr);
