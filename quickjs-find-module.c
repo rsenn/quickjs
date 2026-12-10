@@ -110,9 +110,12 @@ js_find_module_path(JSContext* ctx, const char* module_name, void* opaque, JSVal
   JSModuleDef* ret = NULL;
   char* filename = NULL;
 
-  if(!module_name[strchrs(module_name, "." PATHSEP_STR)])
-    filename = js_find_module(ctx, module_name);
-  else {
+  if(!module_name[strchrs(module_name, "." PATHSEP_STR)]) {
+    if(!(filename = js_find_module(ctx, module_name))) {
+      JS_ThrowReferenceError(ctx, "could not load module '%s'", module_name);
+      return NULL;
+    }
+  } else {
     /* explicit paths are taken literally, anything else (e.g. 'lws.so')
        is searched in the module path first and used as-is as fallback */
     BOOL explicit_path = module_name[0] == PATHSEP_CHAR || module_name[0] == '/' ||
