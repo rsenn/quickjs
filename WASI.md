@@ -63,7 +63,9 @@ terminal, a writable in-memory file system. No server.
    really uses. `os.readdir`, `os.stat`, `std.loadFile`, `import` of files
    from the VFS must work. Persistence (IndexedDB/OPFS) is postponed.
 9. **Share the host with shish and phalanx**: shish's `web/wasi-host.js` is
-   the single source; this repo keeps a copy plus a check test (below).
+   the single source; this repo keeps a copy plus a check test (below). Done 2026-12-10: `web/wasi-host.js`,
+   `sh web/sync-wasi-host.sh [--check]`, `tests/test_wasi_host_copy.sh`.
+   Spawning a second guest (shish) from this module: `../qjs-modules/doc/wasm-runtime-bridge.md`.
 
 ## Page layout
 
