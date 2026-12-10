@@ -94,7 +94,7 @@ function(make_module_header SOURCE)
   make_script(
     "${SCRIPT}"
     "message(\"Generating module '${NAME}'\")\nremake_module(${SOURCE})\n"
-    "${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Functions.cmake;${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Compat.cmake;${CMAKE_CURRENT_SOURCE_DIR}/cmake/QuickJSModule.cmake"
+    "${QJS_MODULES_DIR}/cmake/Functions.cmake;${QJS_MODULES_DIR}/cmake/Compat.cmake;${CMAKE_CURRENT_SOURCE_DIR}/cmake/QuickJSModule.cmake"
   )
   add_custom_target(
     ${BASE}.h ALL
@@ -312,6 +312,8 @@ function(make_module FNAME)
 
 endfunction()
 
+include(${CMAKE_CURRENT_LIST_DIR}/FetchQJSModule.cmake)
+
 function(add_quickjs_modules_subdirs)
   set(subdirs "")
 
@@ -328,14 +330,10 @@ function(add_quickjs_modules_subdirs)
     string(TOLOWER "${mod}" mod_lower)
     set(subdir "qjs-${mod_lower}")
 
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${subdir}")
-      string(TOUPPER "${mod}" mod_upper)
-      set(option_name "MODULE_${mod_upper}")
-
-      option(${option_name} "Enable ${mod} module" ${default_val})
-      if(${option_name})
-        list(APPEND subdirs "${subdir}")
-      endif()
+    qjs_module_option(${mod} ${default_val})
+    string(TOUPPER "${mod}" mod_upper)
+    if(MODULE_${mod_upper} AND QJS_${mod_upper}_DIR)
+      list(APPEND subdirs "${subdir}")
     endif()
   endforeach()
 

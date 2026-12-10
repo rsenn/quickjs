@@ -250,6 +250,9 @@ macro(configure_quickjs_module_path)
 
 endmacro(configure_quickjs_module_path)
 
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Functions.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Checks.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Compat.cmake)
+if(NOT QJS_MODULES_DIR)
+  set(QJS_MODULES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules")
+endif()
+include(${QJS_MODULES_DIR}/cmake/Functions.cmake)
+include(${QJS_MODULES_DIR}/cmake/Checks.cmake)
+include(${QJS_MODULES_DIR}/cmake/Compat.cmake)

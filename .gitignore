@@ -1,1 +1,11 @@
 /build/
+/qjs-debugger/
+/qjs-ffi/
+/qjs-glfw/
+/qjs-imgui/
+/qjs-lws/
+/qjs-modules/
+/qjs-nanovg/
+/qjs-opencv/
+/qjs-rgfw/
+/qjs-sound/
