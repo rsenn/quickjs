@@ -113,6 +113,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-libraries.cmake)
 # qjs-modules provides the shared cmake helpers, so it has to be present this early
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchQJSModule.cmake)
 qjs_module_option(Modules ON)
+# the shared helpers are needed even when MODULE_MODULES is OFF (a qjs-* project that
+# builds quickjs nested switches every module off, qjs-modules included)
+if(NOT QJS_MODULES_DIR)
+  qjs_module_source_dir(Modules _qjs_modules_dir)
+  set(QJS_MODULES_DIR "${_qjs_modules_dir}" CACHE INTERNAL "Source directory of qjs-modules")
+endif()
 include(${QJS_MODULES_DIR}/cmake/Functions.cmake)
 include(${QJS_MODULES_DIR}/cmake/Checks.cmake)
 include(${QJS_MODULES_DIR}/cmake/Compat.cmake)
