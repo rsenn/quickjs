@@ -110,9 +110,12 @@ include(CheckSymbolExists)
 include(CheckTypeSize)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/UseMultiArch.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-libraries.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Functions.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Checks.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/qjs-modules/cmake/Compat.cmake)
+# qjs-modules provides the shared cmake helpers, so it has to be present this early
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/FetchQJSModule.cmake)
+qjs_module_option(Modules ON)
+include(${QJS_MODULES_DIR}/cmake/Functions.cmake)
+include(${QJS_MODULES_DIR}/cmake/Checks.cmake)
+include(${QJS_MODULES_DIR}/cmake/Compat.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/try-compiler.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/CheckFlags.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/check-shared.cmake)
@@ -1061,6 +1064,7 @@ add_quickjs_modules_subdirs(
   Modules
   OpenCV:OFF
   Sound:OFF
+  RGFW:OFF
   ORT:OFF
   Debugger:${QUICKJS_DEBUGGER})
 
@@ -1118,9 +1122,13 @@ set(QUICKJS_SOURCES_ROOT
 option(QUICKJS_VERBOSE_MODULES "Show the configure output of each module" OFF)
 
 foreach(MODULE_SUBDIR ${MODULE_SUBDIRS})
-  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${MODULE_SUBDIR}/CMakeLists.txt)
+  # qjs-<name> -> QJS_<NAME>_DIR (in-tree, sibling or cloned)
+  string(REGEX REPLACE "^qjs-" "" MODULE_NAME "${MODULE_SUBDIR}")
+  string(TOUPPER "${MODULE_NAME}" MODULE_NAME)
+  set(MODULE_SRCDIR "${QJS_${MODULE_NAME}_DIR}")
+  if(EXISTS ${MODULE_SRCDIR}/CMakeLists.txt)
     if(QUICKJS_VERBOSE_MODULES)
-      add_subdirectory(${MODULE_SUBDIR})
+      add_subdirectory(${MODULE_SRCDIR} ${CMAKE_CURRENT_BINARY_DIR}/${MODULE_SUBDIR})
     else(QUICKJS_VERBOSE_MODULES)
       # Only warnings and errors from the modules; progress is one line each.
       message(STATUS "Module ${MODULE_SUBDIR}")
@@ -1131,11 +1139,11 @@ foreach(MODULE_SUBDIR ${MODULE_SUBDIRS})
         set(QUICKJS_MODULE_QUIET TRUE)
       endif()
       set(CMAKE_MESSAGE_LOG_LEVEL WARNING)
-      add_subdirectory(${MODULE_SUBDIR})
+      add_subdirectory(${MODULE_SRCDIR} ${CMAKE_CURRENT_BINARY_DIR}/${MODULE_SUBDIR})
       set(CMAKE_MESSAGE_LOG_LEVEL "${MODULE_LOG_LEVEL_SAVED}")
       unset(QUICKJS_MODULE_QUIET)
     endif(QUICKJS_VERBOSE_MODULES)
-  endif(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${MODULE_SUBDIR}/CMakeLists.txt)
+  endif(EXISTS ${MODULE_SRCDIR}/CMakeLists.txt)
 endforeach(MODULE_SUBDIR ${MODULE_SUBDIRS})
 
 file(
