@@ -1,0 +1,419 @@
+\input texinfo
+
+@iftex
+@afourpaper
+@headings double
+@end iftex
+
+@include version.texi
+
+@setfilename debugger.info
+@settitle QuickJS Debugger Protocol
+
+@titlepage
+@afourpaper
+@sp 7
+@center @titlefont{QuickJS Debugger Protocol}
+@sp 3
+@center Version: @value{VERSION}
+@end titlepage
+
+@contents
+
+@chapter Introduction
+
+The QuickJS debugger is built into the engine (@file{quickjs-debugger.c},
+hooks in @file{quickjs.c}) and compiled in when @code{QUICKJS_DEBUGGER} is
+defined. The engine is the server side of the protocol: it runs the program,
+reports why it stopped and answers requests while it is stopped. A client (the
+debugger adapter, for example the DAP adapter of @code{qjs-debugger}) sends
+breakpoints and requests.
+
+This document describes the engine protocol, not the Debug Adapter Protocol.
+The adapter translates between the two.
+
+@section Building
+
+Define @code{QUICKJS_DEBUGGER} when building the engine. Without it all
+debugger hooks compile to nothing. The transport is
+@file{quickjs-debugger-transport-unix.c} (TCP on POSIX) or
+@file{quickjs-debugger-transport-win.c} (Windows; it has no signal support).
+
+@section Starting a session
+
+The debugger is enabled with environment variables, read once by the
+process that runs the program (@code{qjs}, @code{qjsm}):
+
+@table @code
+@item QUICKJS_DEBUG_ADDRESS=@var{host}:@var{port}
+The process connects to a client that is already listening. The port
+defaults to 9229.
+
+@item QUICKJS_DEBUG_LISTEN_ADDRESS=@var{host}:@var{port}
+The process listens and waits for one client before running the program.
+Port 0 chooses an ephemeral port. The chosen address is printed on stderr:
+@example
+quickjs debugger waiting for connection on 127.0.0.1:41231 (pid 4711)
+@end example
+
+@item QUICKJS_DEBUG_SIGNAL=USR1|USR2|HUP|none
+Late attach (POSIX only). A process started without the variables above
+installs a handler for this signal, default @code{USR1}. The handler only
+sets a flag. At the next interrupt poll the engine opens a listener
+(see @code{QUICKJS_DEBUG_SIGNAL_ADDRESS}), prints the line above on stderr
+and blocks until one client has connected. @code{none} installs no handler.
+
+@item QUICKJS_DEBUG_SIGNAL_ADDRESS=@var{host}:@var{port}
+Listen address for the signal attach, default @code{127.0.0.1:0}.
+It is also possible to find the port with @code{ss -ltnp} or @code{netstat}.
+
+@item QUICKJS_DEBUG_KEEP_SOURCE=1
+Keep the text of every compiled script and module so the @code{source}
+request can serve it (see @ref{Sources and modules}). It is on implicitly
+when @code{QUICKJS_DEBUG_ADDRESS} or @code{QUICKJS_DEBUG_LISTEN_ADDRESS} is
+set. A process attached late by signal keeps source only when this variable
+was set at startup.
+@end table
+
+@subsection Limits of a late attach
+
+Functions that are already running when the client attaches use the normal
+(non-debug) opcode dispatch. Breakpoints and steps in those frames do not
+work, so a breakpoint in the top level code of a script that is already
+running never fires. Functions entered after the attach are fully debuggable.
+
+@chapter Transport and framing
+
+The transport is a byte stream (TCP). Both directions use the same framing:
+@example
+@var{LLLLLLLL}\n@var{JSON}\n
+@end example
+@var{LLLLLLLL} is the length of @var{JSON} plus its trailing newline, as eight
+lowercase hexadecimal digits, followed by a newline. The length prefix is
+therefore always 9 bytes. Example:
+@example
+0000005a
+@{"type":"event","event":@{"type":"StoppedEvent","reason":"entry","thread":94...@}@}
+@end example
+
+The engine never sends anything unsolicited except events (@pxref{Events}).
+While the program runs the engine does not read from the socket; messages
+are processed only while it is stopped. A client that wants to interrupt a
+running program sends the @code{pause} request, which is read at the next
+check point (the engine polls the socket between opcodes).
+
+@chapter Message types
+
+Every message is a JSON object with a @code{type} field.
+
+@section Messages from the engine
+
+@table @code
+@item event
+@code{@{"type":"event","event":@{...@}@}}, see @ref{Events}.
+@item response
+@code{@{"type":"response","request_seq":@var{N},"body":@var{value}@}},
+the answer to a @code{request}. @var{N} is the @code{request_seq} of the
+request. A request with no result has no @code{body} field.
+@item breakpoints
+@code{@{"type":"breakpoints","breakpoints":@{...@}@}}, the answer to a
+@code{breakpoints} message that has a @code{path} field (@pxref{Breakpoints}).
+@end table
+
+@section Messages from the client
+
+@table @code
+@item request
+@code{@{"type":"request","request":@{"request_seq":@var{N},"command":"@var{name}","args":@{...@}@}@}}.
+Answered by exactly one @code{response}. @xref{Requests}.
+@item continue
+Resumes execution without a response. The adapter should prefer the
+@code{continue} @emph{request}: it sets the stepping state so the
+breakpoint at the current pc does not stop a second time.
+@item breakpoints
+Line breakpoints of one file (@pxref{Breakpoints}).
+@item functionBreakpoints
+Function breakpoints (@pxref{Function breakpoints}).
+@item stopOnException
+Exception breakpoints (@pxref{Exception breakpoints}).
+@end table
+
+Breakpoint messages may be sent at any time while the engine reads (that is,
+while it is stopped, which includes the initial stop at attach).
+
+@chapter Events
+@anchor{Events}
+
+All events are @code{@{"type":"event","event":@{"type":@var{T},...@}@}}.
+
+@table @code
+@item StoppedEvent
+@code{@{"type":"StoppedEvent","reason":@var{R},"thread":@var{id}@}}. The
+program is stopped and the engine now waits for messages until it receives
+@code{continue}, a resuming request or a step request. @var{id} is the
+numeric identity of the stopped context, the same id that @code{threads}
+reports. @var{R} is one of:
+
+@multitable @columnfractions .28 .72
+@item @code{entry} @tab sent once on connect, before the program runs
+@item @code{breakpoint} @tab a line breakpoint (condition and hit count passed)
+@item @code{function breakpoint} @tab entry of a function with a function breakpoint
+@item @code{exception} @tab a throw, depending on @code{stopOnException}
+@item @code{pause} @tab answer to a @code{pause} request
+@item @code{step} @tab end of @code{next} or @code{stepOut}
+@item @code{stepIn} @tab end of @code{stepIn}, also @code{stepIn} with @code{targetId}
+@end multitable
+
+@item ThreadEvent
+@code{@{"type":"ThreadEvent","reason":"new"|"exited","thread":@var{id}@}}.
+Sent when a JSContext is created or freed in the runtime. Not sent for
+the engine's own debugging context.
+@end table
+
+@chapter Breakpoints
+
+@section Line breakpoints
+@anchor{Breakpoints}
+
+Client message, one per source file; it replaces the whole list of that file:
+@example
+@{"type":"breakpoints",
+ "breakpoints":@{"path":"/abs/file.js",
+                "breakpoints":[@{"line":12@},
+                               @{"line":20,"condition":"i == 3"@},
+                               @{"line":30,"hitCondition":">=2"@}]@}@}
+@end example
+
+Each element is stored exactly as sent. Keys the engine uses:
+
+@table @code
+@item line
+1-based line number.
+@item condition
+JavaScript expression evaluated in the top frame at the breakpoint. The
+breakpoint stops only when the result is truthy. If the evaluation throws the
+engine stops (so errors are noticed). Evaluation does not re-enter the
+debugger.
+@item hitCondition
+Evaluated after @code{condition} passed, against the number of hits so
+far (counted including this one). Syntax: @code{N} or @code{==N} (the
+@var{N}th hit), @code{>N}, @code{>=N}, @code{<N}, @code{<=N}, @code{%N}
+(every @var{N}th hit). An unparsable condition always stops.
+@item hits
+Set by the engine (do not send). Counts hits of the record. When the same
+file is sent again, a record with the same @code{line} and the same
+@code{hitCondition} keeps its count.
+@end table
+
+Other keys (for example @code{logMessage}) are kept but ignored by the engine;
+log points are implemented by the adapter. When several records are on one
+line the breakpoint stops if any record wants to.
+
+The path must be the file name the function was compiled with (the engine
+also resolves a relative name through @code{realpath}).
+
+@subsection Reading breakpoints back
+
+@example
+@{"type":"breakpoints","path":"/abs/file.js"@}
+@end example
+The engine answers with @code{@{"type":"breakpoints","breakpoints":@var{data}@}}
+where @var{data} is the stored record of that file
+(@code{@{breakpoints:[...],dirty:@var{N}@}}) or absent.
+
+@section Function breakpoints
+@anchor{Function breakpoints}
+
+@example
+@{"type":"functionBreakpoints",
+ "breakpoints":[@{"name":"f"@},
+                @{"name":"A.run","condition":"n > 1","hitCondition":"3"@}]@}
+@end example
+
+Replaces the whole list. A record matches at function entry when its
+@code{name} equals the function's name; @code{A.b} also matches a function
+named @code{b} (methods carry no class name in the bytecode). @code{condition}
+and @code{hitCondition} work as for line breakpoints, and counters are kept
+across re-sends by @code{name}. The stop reason is @code{function breakpoint}.
+If a line breakpoint is on the entry line it wins and the function
+breakpoint is not counted.
+
+The engine cannot say whether a name exists (the function may not be loaded
+yet), so there is no verification answer.
+
+@section Exception breakpoints
+@anchor{Exception breakpoints}
+
+@example
+@{"type":"stopOnException","stopOnException":true,"uncaughtOnly":false@}
+@end example
+
+@table @code
+@item stopOnException
+Stop when an exception is thrown. The stop reason is @code{exception}.
+@item uncaughtOnly
+Optional, default false. Only stop for exceptions that nothing catches. The
+decision is made while unwinding: the engine looks for a catch handler in the
+value stack of every bytecode frame up to the first native caller. If it finds
+none, the stop is at the frame where the exception leaves the outermost
+bytecode frame (not at the throw site; the throw stack is in
+@code{exceptionInfo}).
+@end table
+
+Known limits of @code{uncaughtOnly}: a throw inside an async function counts
+as uncaught (the promise machinery catches it); an exception in a
+@code{try}/@code{finally} counts as caught.
+
+@chapter Requests
+@anchor{Requests}
+
+All requests are valid only while the engine is stopped. @code{frameId}
+is the index in the @code{stackTrace} list (0 is the top frame).
+A request that fails is answered with a body containing @code{error}
+(string) where noted. An unknown command gets no response.
+
+@section Execution control
+
+These answer with an empty response (no @code{body}) and resume the program.
+
+@table @code
+@item continue
+Run until the next stop. Sets the step state so that the breakpoint at the
+current pc is not hit again.
+@item next
+Step over: run to the next line in the same frame or a shallower one.
+@item stepIn
+Step into: stop at the next line of any frame. With @code{args.targetId}
+(from @code{stepInTargets}) the engine first runs to that call and then
+steps into it.
+@item stepOut
+Run until the current function returns, stop in the caller.
+@item pause
+Not a resume: answers at once and sends a @code{StoppedEvent} with reason
+@code{pause}. Used while the engine is stopped at a check point to re-stop.
+@end table
+
+@section Stack and variables
+
+@table @code
+@item stackTrace
+No args. Answer: array of frames
+@code{@{id,name,filename,line@}}, top frame first. Native frames have name
+@code{(native)} and no filename.
+
+@item scopes
+Args @code{@{frameId@}}. Answer: three scopes
+@code{@{name,reference,expensive@}}: @code{Local} (reference
+@code{(frame<<2)+1}), @code{Closure} (@code{+2}) and @code{Global} (@code{+0},
+expensive). References below @code{stackDepth<<2} denote these scopes.
+
+@item variables
+Args @code{@{variablesReference,filter?,start?,count?@}}. Answer: array of
+@code{@{name,value,type,variablesReference,indexedVariables?@}}. @code{type}
+is @code{string integer float boolean null undefined object}. An object has a
+@code{variablesReference} greater than 0 that can be expanded; arrays carry
+@code{indexedVariables} and the value @code{Array (n)}. Only the filter
+@code{indexed} (with @code{start} and @code{count}) is supported; any other
+filter returns all own string and symbol properties. References handed out in
+a stop are valid only until the program resumes.
+
+@item evaluate
+Args @code{@{frameId,expression@}}. Evaluates in the frame. Answer
+@code{@{result,type,variablesReference@}}. An exception is returned as the
+result value, not as an error.
+
+@item setVariable
+Args @code{@{variablesReference,name,value,frameId?@}} where @code{value} is
+an expression string. Assigning in a scope reference evaluates
+@code{name = (value)} in that frame, which writes back to locals and closure
+variables; the Global scope and object references use property set. Answer
+@code{@{value,type,variablesReference@}} or @code{@{error@}}. Not assignable:
+@code{this}, @code{<exception>} and names that are not identifiers.
+
+@item setExpression
+Args @code{@{frameId,expression,value@}}. Evaluates
+@code{(expression) = (value)} in the frame. Same answer as
+@code{setVariable}.
+
+@item exceptionInfo
+No args. Describes the last exception stop. Answer:
+@example
+@{"exceptionId":"TypeError","description":"x is not a function",
+ "breakMode":"always"|"unhandled",
+ "details":@{"typeName":..,"message":..,"stackTrace":..@}@}
+@end example
+@code{exceptionId} is @code{none} when no exception stop happened.
+@end table
+
+@section Sources and modules
+@anchor{Sources and modules}
+
+@table @code
+@item modules
+No args. Answer: array of @code{@{name,native@}} for the modules loaded in the
+stopped context. @code{native} is true for C modules.
+
+@item loadedSources
+No args. Answer: array of @code{@{path,hasContent@}}: every script or module
+whose text was kept (@code{hasContent} true), plus non-native modules whose
+text is not known (false).
+
+@item source
+Args @code{@{path@}}. Answer @code{@{content@}} (the text) or
+@code{@{error@}} when it was not kept. File names beginning with @code{<}
+(for example eval'd code) are never kept.
+@end table
+
+@section Targets, locations and threads
+
+@table @code
+@item stepInTargets
+Args @code{@{frameId@}}. Answer: array of @code{@{id,line,label@}}, one per
+call operation on the frame's current line. @code{id} is the bytecode offset
+and is the value to pass as @code{targetId} to @code{stepIn}.
+
+@item breakpointLocations
+Args @code{@{path,line,endLine?@}}. Answer: array of @code{@{line@}}, the
+lines in the range that have code, from the functions known for that file
+(frames, modules and their nested functions). Code of a finished top level
+script is not known, so the answer may be empty.
+
+@item threads
+No args. Answer: array of @code{@{id,name,stopped@}}, one per JSContext of the
+runtime. The runtime has one stack, so only the stopped context has
+frames.
+@end table
+
+@chapter Not implemented
+
+@table @asis
+@item @code{gotoTargets}, @code{goto}
+The interpreter keeps the pc in a local variable and the stack depth at a
+jump target is not known at run time (it would corrupt the stack).
+@item @code{restartFrame}
+Needs unwinding the C stack of nested calls.
+@item @code{disassemble}, instruction breakpoints, @code{readMemory},
+@code{writeMemory}, data breakpoints
+Not started.
+@item @code{module} and @code{loadedSource} events
+Clients re-request the lists.
+@end table
+
+@chapter Example session
+
+A client attaching to a process started with
+@code{QUICKJS_DEBUG_LISTEN_ADDRESS=127.0.0.1:9229}; @code{>} is client to
+engine, @code{<} engine to client (framing omitted):
+@example
+< @{"type":"event","event":@{"type":"StoppedEvent","reason":"entry","thread":94...@}@}
+> @{"type":"breakpoints","breakpoints":@{"path":"/w/t.js","breakpoints":[@{"line":3,"condition":"i==2"@}]@}@}
+> @{"type":"request","request":@{"request_seq":1,"command":"continue"@}@}
+< @{"type":"response","request_seq":1@}
+< @{"type":"event","event":@{"type":"StoppedEvent","reason":"breakpoint","thread":94...@}@}
+> @{"type":"request","request":@{"request_seq":2,"command":"stackTrace"@}@}
+< @{"type":"response","request_seq":2,"body":[@{"id":0,"name":"f","filename":"/w/t.js","line":3@}]@}
+> @{"type":"request","request":@{"request_seq":3,"command":"evaluate","args":@{"frameId":0,"expression":"i"@}@}@}
+< @{"type":"response","request_seq":3,"body":@{"result":"2","type":"integer","variablesReference":0@}@}
+@end example
+
+@bye
