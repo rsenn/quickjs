@@ -4,7 +4,7 @@
 
 ## Debugger: remaining DAP feature gaps
 
-Groups 1-4 engine side are done and documented in `doc/debugger.texi` (engine patches
+Groups 1-4 are done on both sides and documented in `doc/debugger.texi` (engine patches
 `patches/010`-`015`; adapter in `~/Sources/qjs-debugger`). Split of work: **E** = engine side
 (this repo: `quickjs-debugger.c/.h`, `quickjs.c`, new patch in `patches/`), **A** = adapter side
 (qjs-debugger repo; ask the `qjs-debugger` session). Every item needs a test, a section in
@@ -29,30 +29,17 @@ debugger.
   (`{"type":"capabilities"}`) so a new adapter can detect an old engine.
 - Dropped: `restartFrame` (needs unwinding the C stack of nested `JS_CallInternal`).
 
-### Group 4 adapter work (engine side done, patch 015, documented in `doc/debugger.texi`)
-
-Engine requests/messages to wire in `~/Sources/qjs-debugger/vscode-dap.js` (ask the `qjs-debugger` session
-after the engine patch is committed):
-
-- [ ] `disassemble` (DAP `disassemble`, `supportsDisassembleRequest`). `instructionReference` of a frame
-  is the `pc` of `stackTrace` (also give the frame `instructionPointerReference`). The engine returns the
-  whole function with `offset`/`line`/`instruction`; map a window around `instructionReference` +
-  `offset`/`instructionOffset`/`instructionCount` in the adapter.
-- [ ] `setInstructionBreakpoints` (`supportsInstructionBreakpoints`) -> `instructionBreakpoints` message;
-  `instructionReference` must carry `filename`, `function`, `line` of the `disassemble` answer plus the
-  offset (e.g. a JSON string).
-- [ ] `readMemory` / `writeMemory` (`supportsReadMemoryRequest`, `supportsWriteMemoryRequest`); DAP
-  `memoryReference` is the engine's `memoryReference` of a `variables` entry, data is base64 as in DAP.
-- [ ] `dataBreakpointInfo` / `setDataBreakpoints` (`supportsDataBreakpoints`). A client that adds a watch
-  must re-send the ids of the active ones.
-- [ ] Tests: `test/dap-features.js` cases for the four, README line, `doc/quickjs-debugger.md` (the
-  engine protocol doc there still lacks group 4; sync it from `doc/debugger.texi`).
-
 ### Open: not started
 
 - [ ] Stepping by instruction (`granularity: instruction` for next/stepIn): new step mode that stops at
   the next opcode check.
 - [ ] Data breakpoints on frame locals (needs a different snapshot source than an object property).
+- [ ] Unverified (adapter side of group 4 is done, uncommitted in qjs-debugger): real VS Code (hex editor,
+  disassembly view); data breakpoints with condition/hitCondition and instruction breakpoints with
+  condition/hitCondition (pass-through only); a disassemble reference that outlived a resume (stale frame
+  index); one non-reproducible `dap-features` failure in a full `test/run.sh` run (suspected port collision of
+  adapter processes, `20000+pid%40000`); the installed qjsm links an older libquickjs.so, tests need
+  `LD_LIBRARY_PATH=~/Sources/quickjs/build/x86_64-linux-gnu`.
 - [ ] Unverified: data watches and instruction breakpoints after a late SIGUSR1 attach (running frames keep
   the non-debug dispatch), `disassemble` of generator/async/class constructor functions and of module
   top level code, a watch on a property of a `Proxy`-wrapped or frozen object, performance with many
