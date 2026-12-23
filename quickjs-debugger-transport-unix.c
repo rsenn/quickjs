@@ -118,7 +118,7 @@ js_debugger_parse_sockaddr(const char* address) {
   // assert(port_string);
   if(port_string) {
     port = atoi(port_string + 1);
-    assert(port);
+    assert(port >= 0);
     host_string[port_string - address] = 0;
   }
 
@@ -185,6 +185,14 @@ js_debugger_wait_connection(JSContext* ctx, const char* address) {
   assert(ret >= 0);
 
   listen(server, 1);
+
+  {
+    /* report the actual port (needed when 0 was requested) */
+    struct sockaddr_in bound;
+    socklen_t bound_len = sizeof(bound);
+    if(getsockname(server, (struct sockaddr*)&bound, &bound_len) == 0)
+      fprintf(stderr, "quickjs debugger waiting for connection on %s:%d (pid %d)\n", inet_ntoa(bound.sin_addr), ntohs(bound.sin_port), (int)getpid());
+  }
 
   struct sockaddr_in client_addr;
   socklen_t client_addr_size = (socklen_t)sizeof(addr);

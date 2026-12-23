@@ -66,6 +66,7 @@ void js_debugger_new_context(JSContext* ctx);
 void js_debugger_free_context(JSContext* ctx);
 void js_debugger_check(JSContext* ctx, const uint8_t* pc);
 void js_debugger_exception(JSContext* ctx);
+void js_debugger_poll_signal(JSContext* ctx);
 void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
 
 void

@@ -1,0 +1,154 @@
+diff --git a/quickjs-debugger-transport-unix.c b/quickjs-debugger-transport-unix.c
+index 25ff9c6..ec3a7c1 100644
+--- a/quickjs-debugger-transport-unix.c
++++ b/quickjs-debugger-transport-unix.c
+@@ -118,7 +118,7 @@ js_debugger_parse_sockaddr(const char* address) {
+   // assert(port_string);
+   if(port_string) {
+     port = atoi(port_string + 1);
+-    assert(port);
++    assert(port >= 0);
+     host_string[port_string - address] = 0;
+   }
+ 
+@@ -186,6 +186,14 @@ js_debugger_wait_connection(JSContext* ctx, const char* address) {
+ 
+   listen(server, 1);
+ 
++  {
++    /* report the actual port (needed when 0 was requested) */
++    struct sockaddr_in bound;
++    socklen_t bound_len = sizeof(bound);
++    if(getsockname(server, (struct sockaddr*)&bound, &bound_len) == 0)
++      fprintf(stderr, "quickjs debugger waiting for connection on %s:%d (pid %d)\n", inet_ntoa(bound.sin_addr), ntohs(bound.sin_port), (int)getpid());
++  }
++
+   struct sockaddr_in client_addr;
+   socklen_t client_addr_size = (socklen_t)sizeof(addr);
+   int client = accept(server, (struct sockaddr*)&client_addr, &client_addr_size);
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 12d5444..94b0b6f 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -560,8 +560,95 @@ js_debugger_context_event(JSContext* caller_ctx, const char* reason) {
+   js_transport_send_event(info, event);
+ }
+ 
++#ifndef _WIN32
++#include <signal.h>
++
++/* signal-triggered attach: a runtime started without QUICKJS_DEBUG_* can
++   still be debugged by sending it SIGUSR1 (or the signal named by
++   QUICKJS_DEBUG_SIGNAL, e.g. "USR2"; "none" disables). the handler only
++   sets a flag; the listener is opened from the interrupt poll, where the
++   JS state is consistent. address: QUICKJS_DEBUG_SIGNAL_ADDRESS, default
++   127.0.0.1:0 (kernel picks the port, it is printed to stderr and shows
++   up in netstat/ss -ltnp) */
++static volatile sig_atomic_t debugger_signal_pending;
++
++static void
++js_debugger_signal_handler(int sig) {
++  (void)sig;
++  debugger_signal_pending = 1;
++}
++
++static void
++js_debugger_install_signal(void) {
++  static int done;
++  const char* name;
++  int sig = SIGUSR1;
++  struct sigaction sa, old;
++
++  if(done)
++    return;
++  done = 1;
++
++  if((name = getenv("QUICKJS_DEBUG_SIGNAL")) && *name) {
++    if(!strcmp(name, "none"))
++      return;
++    if(!strncmp(name, "SIG", 3))
++      name += 3;
++    if(!strcmp(name, "USR1"))
++      sig = SIGUSR1;
++    else if(!strcmp(name, "USR2"))
++      sig = SIGUSR2;
++    else if(!strcmp(name, "HUP"))
++      sig = SIGHUP;
++    else
++      return;
++  }
++
++  memset(&sa, 0, sizeof(sa));
++  sa.sa_handler = js_debugger_signal_handler;
++  sigemptyset(&sa.sa_mask);
++  sa.sa_flags = SA_RESTART;
++  /* leave a handler somebody else installed alone */
++  if(sigaction(sig, NULL, &old) == 0 && old.sa_handler == SIG_DFL)
++    sigaction(sig, &sa, NULL);
++}
++
++/* called from the interrupt poll (quickjs.c) */
++void
++js_debugger_poll_signal(JSContext* ctx) {
++  JSDebuggerInfo* info;
++  const char* address;
++
++  if(!debugger_signal_pending)
++    return;
++  debugger_signal_pending = 0;
++
++  info = js_debugger_info(JS_GetRuntime(ctx));
++  if(info->transport_close || info->is_debugging)
++    return;
++
++  address = getenv("QUICKJS_DEBUG_SIGNAL_ADDRESS");
++  if(!address || !*address)
++    address = "127.0.0.1:0";
++
++  info->is_debugging = 1;
++  info->ctx = ctx;
++  js_debugger_wait_connection(ctx, address);
++  info->is_debugging = 0;
++  info->ctx = NULL;
++  /* from now on the per-opcode checks of newly entered functions are active */
++  info->attempted_connect = info->attempted_wait = 1;
++}
++#else
++void
++js_debugger_poll_signal(JSContext* ctx) {}
++#endif
++
+ void
+ js_debugger_new_context(JSContext* ctx) {
++#ifndef _WIN32
++  js_debugger_install_signal();
++#endif
+   js_debugger_context_event(ctx, "new");
+ }
+ 
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index caf7008..6b029cd 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -66,6 +66,7 @@ void js_debugger_new_context(JSContext* ctx);
+ void js_debugger_free_context(JSContext* ctx);
+ void js_debugger_check(JSContext* ctx, const uint8_t* pc);
+ void js_debugger_exception(JSContext* ctx);
++void js_debugger_poll_signal(JSContext* ctx);
+ void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
+ 
+ void
+diff --git a/quickjs.c b/quickjs.c
+index a6772b0..a7a472f 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -7889,6 +7889,9 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
+ {
+     JSRuntime *rt = ctx->rt;
+     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
++#ifdef QUICKJS_DEBUGGER
++    js_debugger_poll_signal(ctx);
++#endif
+     if (rt->interrupt_handler) {
+         if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
+             JS_ThrowInterrupted(ctx);
