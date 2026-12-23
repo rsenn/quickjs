@@ -1158,3 +1158,27 @@ file(
 )
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/quickjs.pc" DESTINATION "${QUICKJS_PREFIX}/lib/pkgconfig")
+
+# documentation: `make doc` builds doc/debugger.html (needs makeinfo); BUILD_DOC=ON adds it to ALL
+option(BUILD_DOC "Build the HTML documentation with the default target" OFF)
+find_program(MAKEINFO makeinfo)
+if(MAKEINFO)
+  set(DOC_DIR "${CMAKE_CURRENT_BINARY_DIR}/doc")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" DOC_VERSION)
+  string(STRIP "${DOC_VERSION}" DOC_VERSION)
+  file(MAKE_DIRECTORY "${DOC_DIR}")
+  file(WRITE "${DOC_DIR}/version.texi" "@set VERSION ${DOC_VERSION}\n")
+  add_custom_command(
+    OUTPUT "${DOC_DIR}/debugger.html"
+    COMMAND "${MAKEINFO}" --html --no-headers --no-split --number-sections -I "${DOC_DIR}" -o "${DOC_DIR}/debugger.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi" "${DOC_DIR}/version.texi"
+    COMMENT "Generating doc/debugger.html")
+  if(BUILD_DOC)
+    add_custom_target(doc ALL DEPENDS "${DOC_DIR}/debugger.html")
+  else()
+    add_custom_target(doc DEPENDS "${DOC_DIR}/debugger.html")
+  endif()
+else()
+  message(STATUS "makeinfo not found: target 'doc' not available")
+endif()
