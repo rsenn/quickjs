@@ -61356,6 +61356,24 @@ js_debugger_info(JSRuntime* rt) {
   return &rt->debugger_info;
 }
 
+JSAtom
+js_debugger_entry_function_name(JSContext* ctx, const uint8_t* cur_pc) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSObject* p;
+  JSFunctionBytecode* b;
+
+  if(!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+    return JS_ATOM_NULL;
+  p = JS_VALUE_GET_OBJ(sf->cur_func);
+  if(!js_class_has_bytecode(p->class_id))
+    return JS_ATOM_NULL;
+  b = p->u.func.function_bytecode;
+  /* the opcode at the start has been fetched: pc points just past it */
+  if(!b || (cur_pc ? cur_pc : sf->cur_pc) != b->byte_code_buf + 1)
+    return JS_ATOM_NULL;
+  return b->func_name;
+}
+
 const uint8_t*
 js_debugger_current_pc(JSContext* ctx) {
   JSStackFrame* sf = ctx->rt->current_stack_frame;

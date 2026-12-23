@@ -40,7 +40,7 @@ Engine protocol rules agreed so far:
 4. [~] **exceptionInfo** (E+A). E: keep the thrown value of the last exception stop; new request
    returning `{exceptionId, description, breakMode, details{message,typeName,stackTrace}}`.
    A: `supportsExceptionInfoRequest`, map the request.
-5. [ ] **Function breakpoints** (E+A). E: breakpoint by function name (match on function name atom
+5. [~] **Function breakpoints** (E done, A open). E: breakpoint by function name (match on function name atom
    at function entry, filename:line reported back). A: `setFunctionBreakpoints`,
    `supportsFunctionBreakpoints`.
 
@@ -116,5 +116,11 @@ Engine protocol rules agreed so far:
   Uncaught-only stops where the exception escapes (outermost frame, stack of the throw is in
   `details.stackTrace`), not at the throw site. Still to do for 1-4: the adapter side (A) and
   a regression test in the repo. Item 5 (function breakpoints) not started.
+- Item 5, engine side: done and tested, `patches/012-debugger-function-breakpoints.patch`
+  (uncommitted). Message `{"type":"functionBreakpoints","breakpoints":[{name,condition,hitCondition}]}`
+  replaces the whole list (hit counts carried over by name); matched at function entry by function name
+  (`A.b` also matches `b`); stop reason `"function breakpoint"`. The engine cannot report
+  verified/line back (the function may not be loaded yet): the adapter answers `verified:true`.
+  When a line breakpoint is on the entry line, it wins and the function breakpoint is not counted.
 - Rest: nothing started. When picking up: mark the item `[~]` (in progress), keep this list current,
   delete finished items when the patch is committed.

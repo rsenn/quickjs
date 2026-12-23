@@ -49,6 +49,9 @@ typedef struct JSDebuggerInfo {
   void* transport_udata;
 
   JSValue breakpoints;
+  /* function breakpoints: array of {name, condition, hitCondition, hits} */
+  int has_function_breakpoints;
+  JSValue function_breakpoints;
   int exception_breakpoint;
   /* frame and pc of the previous check: the first opcode of a function is checked twice */
   void* last_check_frame;
@@ -104,6 +107,9 @@ JSDebuggerInfo* js_debugger_info(JSRuntime* rt);
 uint32_t js_debugger_stack_depth(JSContext* ctx);
 void* js_debugger_current_frame(JSContext* ctx);
 const uint8_t* js_debugger_current_pc(JSContext* ctx);
+
+// name of the function whose first opcode is at cur_pc (JS_ATOM_NULL if not at a function entry)
+JSAtom js_debugger_entry_function_name(JSContext* ctx, const uint8_t* cur_pc);
 JSValue js_debugger_build_backtrace(JSContext* ctx, const uint8_t* cur_pc);
 JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* cur_pc);
 

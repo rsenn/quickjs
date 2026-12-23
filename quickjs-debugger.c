@@ -452,9 +452,17 @@ js_debugger_same_string(JSContext* ctx, JSValue a, JSValue b, const char* name) 
   return same;
 }
 
-/* a re-sent breakpoint (same line and hitCondition) keeps its hit count */
+/* same line number ("line") or same string (anything else) */
+static int
+js_debugger_same_key(JSContext* ctx, JSValue a, JSValue b, const char* key) {
+  if(!strcmp(key, "line"))
+    return js_get_property_as_uint32(ctx, a, "line") == js_get_property_as_uint32(ctx, b, "line");
+  return js_debugger_same_string(ctx, a, b, key);
+}
+
+/* a re-sent breakpoint (same line or name, and hitCondition) keeps its hit count */
 static void
-js_debugger_carry_hits(JSContext* ctx, JSValue old_list, JSValue new_list) {
+js_debugger_carry_hits(JSContext* ctx, JSValue old_list, JSValue new_list, const char* key) {
   uint32_t i, j, nold = js_get_property_as_uint32(ctx, old_list, "length"), nnew = js_get_property_as_uint32(ctx, new_list, "length");
 
   for(i = 0; i < nnew; i++) {
@@ -462,7 +470,7 @@ js_debugger_carry_hits(JSContext* ctx, JSValue old_list, JSValue new_list) {
     for(j = 0; j < nold; j++) {
       JSValue ob = JS_GetPropertyUint32(ctx, old_list, j);
       uint32_t hits;
-      if(js_get_property_as_uint32(ctx, ob, "line") == js_get_property_as_uint32(ctx, nb, "line") && js_debugger_same_string(ctx, ob, nb, "hitCondition") && (hits = js_get_property_as_uint32(ctx, ob, "hits"))) {
+      if(js_debugger_same_key(ctx, ob, nb, key) && js_debugger_same_string(ctx, ob, nb, "hitCondition") && (hits = js_get_property_as_uint32(ctx, ob, "hits"))) {
         JS_SetPropertyStr(ctx, nb, "hits", JS_NewUint32(ctx, hits));
         JS_FreeValue(ctx, ob);
         break;
@@ -494,7 +502,7 @@ js_process_breakpoints(JSDebuggerInfo* info, JSValue message) {
   JSValue breakpoints = JS_GetPropertyStr(ctx, message, "breakpoints");
   if(!JS_IsUndefined(old_path_data)) {
     JSValue old_list = JS_GetPropertyStr(ctx, old_path_data, "breakpoints");
-    js_debugger_carry_hits(ctx, old_list, breakpoints);
+    js_debugger_carry_hits(ctx, old_list, breakpoints, "line");
     JS_FreeValue(ctx, old_list);
     JS_FreeValue(ctx, old_path_data);
   }
@@ -580,6 +588,18 @@ js_process_debugger_messages(JSDebuggerInfo* info, const uint8_t* cur_pc) {
             JS_FreeCString(ctx, pathStr);
           } else {
             js_process_breakpoints(info, JS_GetPropertyStr(ctx, message, "breakpoints"));
+          }
+        } else if(strcmp("functionBreakpoints", type) == 0) {
+          JSValue list = JS_GetPropertyStr(ctx, message, "breakpoints");
+          if(JS_IsObject(list)) {
+            if(info->has_function_breakpoints) {
+              js_debugger_carry_hits(ctx, info->function_breakpoints, list, "name");
+              JS_FreeValue(ctx, info->function_breakpoints);
+            }
+            info->function_breakpoints = list;
+            info->has_function_breakpoints = 1;
+          } else {
+            JS_FreeValue(ctx, list);
           }
         } else if(strcmp("stopOnException", type) == 0) {
           JSValue stop = JS_GetPropertyStr(ctx, message, "stopOnException");
@@ -789,6 +809,40 @@ js_debugger_hit_condition(const char* s, uint32_t hits) {
   return hits == n;
 }
 
+/* does a breakpoint record (a line or function breakpoint, kept as sent) stop
+   now: its condition (evaluated in the top frame, an error stops) must hold,
+   then it is counted in the record's "hits" and checked against hitCondition */
+static int
+js_debugger_record_stops(JSContext* ctx, JSValue record) {
+  JSValue condition = JS_GetPropertyStr(ctx, record, "condition"), hit_condition;
+  int ok = 1;
+
+  if(JS_IsString(condition)) {
+    JSValue result = js_debugger_evaluate(ctx, 0, condition);
+    if(JS_IsException(result))
+      JS_FreeValue(ctx, JS_GetException(ctx));
+    else
+      ok = JS_ToBool(ctx, result);
+    JS_FreeValue(ctx, result);
+  }
+  JS_FreeValue(ctx, condition);
+
+  if(ok) {
+    uint32_t hits = js_get_property_as_uint32(ctx, record, "hits") + 1;
+    JS_SetPropertyStr(ctx, record, "hits", JS_NewUint32(ctx, hits));
+    hit_condition = JS_GetPropertyStr(ctx, record, "hitCondition");
+    if(JS_IsString(hit_condition)) {
+      const char* str = JS_ToCString(ctx, hit_condition);
+      if(str) {
+        ok = js_debugger_hit_condition(str, hits);
+        JS_FreeCString(ctx, str);
+      }
+    }
+    JS_FreeValue(ctx, hit_condition);
+  }
+  return ok;
+}
+
 /* the pc is on a requested line: decide whether the breakpoint(s) of that
    line really stop. each record (the DAP SourceBreakpoint, kept as sent) may
    carry a condition (evaluated in the top frame, an error stops) and a
@@ -815,40 +869,13 @@ js_debugger_breakpoint_wanted(JSContext* ctx, const uint8_t* cur_pc) {
 
   for(i = 0; i < length; i++) {
     JSValue record = JS_GetPropertyUint32(ctx, breakpoints, i);
-    JSValue condition, hit_condition;
-    int ok = 1;
 
     if((int)js_get_property_as_uint32(ctx, record, "line") != location.line) {
       JS_FreeValue(ctx, record);
       continue;
     }
     found = 1;
-
-    condition = JS_GetPropertyStr(ctx, record, "condition");
-    if(JS_IsString(condition)) {
-      JSValue result = js_debugger_evaluate(ctx, 0, condition);
-      if(JS_IsException(result))
-        JS_FreeValue(ctx, JS_GetException(ctx));
-      else
-        ok = JS_ToBool(ctx, result);
-      JS_FreeValue(ctx, result);
-    }
-    JS_FreeValue(ctx, condition);
-
-    if(ok) {
-      uint32_t hits = js_get_property_as_uint32(ctx, record, "hits") + 1;
-      JS_SetPropertyStr(ctx, record, "hits", JS_NewUint32(ctx, hits));
-      hit_condition = JS_GetPropertyStr(ctx, record, "hitCondition");
-      if(JS_IsString(hit_condition)) {
-        const char* str = JS_ToCString(ctx, hit_condition);
-        if(str) {
-          ok = js_debugger_hit_condition(str, hits);
-          JS_FreeCString(ctx, str);
-        }
-      }
-      JS_FreeValue(ctx, hit_condition);
-    }
-    if(ok)
+    if(js_debugger_record_stops(ctx, record))
       stop = 1;
     JS_FreeValue(ctx, record);
   }
@@ -856,6 +883,37 @@ js_debugger_breakpoint_wanted(JSContext* ctx, const uint8_t* cur_pc) {
 
   /* no record found for this line (should not happen): keep the old behaviour */
   return found ? stop : 1;
+}
+
+/* a function breakpoint matches the function's name; "A.b" also matches a
+   function named "b" (methods carry no class name) */
+static int
+js_debugger_function_breakpoint_wanted(JSDebuggerInfo* info, JSContext* ctx, JSAtom name_atom) {
+  const char* name;
+  uint32_t i, length;
+  int stop = 0;
+
+  if(!info->has_function_breakpoints || name_atom == JS_ATOM_NULL || !(name = JS_AtomToCString(ctx, name_atom)))
+    return 0;
+  length = js_get_property_as_uint32(ctx, info->function_breakpoints, "length");
+
+  if(*name)
+    for(i = 0; i < length; i++) {
+      JSValue record = JS_GetPropertyUint32(ctx, info->function_breakpoints, i);
+      JSValue want = JS_GetPropertyStr(ctx, record, "name");
+      const char* wanted = JS_IsString(want) ? JS_ToCString(ctx, want) : NULL;
+
+      if(wanted) {
+        const char* dot = strrchr(wanted, '.');
+        if((!strcmp(wanted, name) || (dot && !strcmp(dot + 1, name))) && js_debugger_record_stops(ctx, record))
+          stop = 1;
+        JS_FreeCString(ctx, wanted);
+      }
+      JS_FreeValue(ctx, want);
+      JS_FreeValue(ctx, record);
+    }
+  JS_FreeCString(ctx, name);
+  return stop;
 }
 
 // in thread check request/response of pending commands.
@@ -937,11 +995,16 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
   int at_breakpoint = js_debugger_check_breakpoint(ctx, info->breakpoints_dirty_counter, cur_pc);
   if(at_breakpoint && (repeated || !js_debugger_breakpoint_wanted(ctx, cur_pc)))
     at_breakpoint = 0;
+  const char* stop_reason = "breakpoint";
+  if(!at_breakpoint && !repeated && info->has_function_breakpoints && js_debugger_function_breakpoint_wanted(info, ctx, js_debugger_entry_function_name(ctx, cur_pc))) {
+    at_breakpoint = 1;
+    stop_reason = "function breakpoint";
+  }
   if(at_breakpoint) {
     // reaching a breakpoint resets any existing stepping.
     info->stepping = 0;
     info->is_paused = 1;
-    js_send_stopped_event(info, "breakpoint");
+    js_send_stopped_event(info, stop_reason);
   } else if(info->stepping && !step_suspended) {
     if(info->stepping == JS_DEBUGGER_STEP_CONTINUE) {
       // continue needs to proceed over the existing statement (which may be multiple ops)
@@ -1048,6 +1111,10 @@ js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info) {
   }
 
   JS_FreeValue(info->debugging_ctx, info->breakpoints);
+  if(info->has_function_breakpoints) {
+    JS_FreeValue(info->debugging_ctx, info->function_breakpoints);
+    info->has_function_breakpoints = 0;
+  }
 
   JS_FreeContext(info->debugging_ctx);
   info->debugging_ctx = NULL;
