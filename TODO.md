@@ -62,21 +62,21 @@ Engine protocol rules agreed so far:
 
 ### Group 3: execution control
 
-10. [ ] **Threads / thread events** (A, E exists). The engine already sends `ThreadEvent`
+10. [~] **Threads / thread events** (A, E exists). The engine already sends `ThreadEvent`
     (new/exited per JSContext); make the adapter forward them and answer `threads` with all live
     contexts; `stackTrace`/`scopes`/`evaluate` take `threadId` and the engine switches `info->ctx`.
-11. [ ] **stepInTargets / gotoTargets / goto** (E+A). E: list call sites on the current line
+11. [~] **stepInTargets / gotoTargets / goto** (E+A). E: list call sites on the current line
     (decode `OP_call*` positions via pc2line) for `stepInTargets`; `goto` = set the frame's
     `cur_pc` to the pc of a line in the same function (only same-frame, only when the stack depth
     at the target equals the current one). A: the three requests and capabilities
     (`supportsStepInTargetsRequest`, `supportsGotoTargetsRequest`). Also run-to-cursor in the
     adapter via a temporary one-shot breakpoint (no engine change).
-12. [ ] **restartFrame** (E+A). E: only safe for the top frame of a plain (non-generator,
+12. [-] **restartFrame** (E+A). E: only safe for the top frame of a plain (non-generator,
     non-async) function with no pending try blocks: unwind to the call and re-invoke; refuse
     otherwise. A: `supportsRestartFrame`. Lower priority, may be dropped if too fragile.
 13. [ ] **restart** (A). Terminate and relaunch the launch configuration; no engine work.
     `supportsRestartRequest`.
-14. [ ] **Breakpoint locations** (E+A). E: given a file and line range, return the lines that
+14. [~] **Breakpoint locations** (E+A). E: given a file and line range, return the lines that
     have code (reuse the pc2line walk of `js_debugger_check_breakpoint`). A: `breakpointLocations`
     + `supportsBreakpointLocationsRequest`; also lets `setBreakpoints` report `verified:false`
     with a moved line instead of silently not binding.
@@ -133,6 +133,21 @@ Engine protocol rules agreed so far:
   attached later via SIGUSR1 serves `source` only with QUICKJS_DEBUG_KEEP_SOURCE=1. Not done: engine
   events `module`/`loadedSource` (clients re-request), `this`/`<exception>` cannot be assigned.
   Open for 6-8: adapter side (A), sourceReference mapping for frames whose file does not exist, tests.
+- Items 10, 11 (partly), 14, engine side: done and tested with a raw client,
+  `patches/014-debugger-targets-locations-threads.patch` (uncommitted). Engine requests: `threads` ->
+  [{id,name,stopped}] (all contexts of the runtime; id as in ThreadEvent; the stack is shared by the
+  runtime, so only the stopped one has frames); `stepInTargets` {frameId} -> [{id (pc offset), line,
+  label}] (the call ops on the frame's current line); `stepIn` with `targetId` runs to that call, then
+  steps into it; `breakpointLocations` {path,line,endLine?} -> [{line}] (lines with code in the
+  functions known for that file: frames, modules and their nested functions; code of a finished
+  top-level script is not known). Open: adapter side (`threads` from the engine list, thread events,
+  stepInTargets, stepIn targetId, breakpointLocations, run-to-cursor via a one-shot breakpoint,
+  item 13 restart), tests.
+- Item 11 not done: `gotoTargets`/`goto`: the interpreter keeps the pc in a local, and the value-stack
+  depth at a target pc is not known at run time (the stack-size tables are freed after compilation),
+  so a jump could corrupt the stack. Needs a compile-time table kept per function; postponed.
+- Item 12 dropped: restartFrame needs to unwind the C stack of nested JS_CallInternal calls; not
+  possible without redesigning the call path.
 - Item 9 (output events): adapter only, not started.
 - Rest: nothing started. When picking up: mark the item `[~]` (in progress), keep this list current,
   delete finished items when the patch is committed.

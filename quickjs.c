@@ -61360,6 +61360,136 @@ js_debugger_info(JSRuntime* rt) {
   return &rt->debugger_info;
 }
 
+static void
+js_debugger_collect_lines(JSContext* ctx, JSFunctionBytecode* b, const char* path, int from, int to, uint8_t* map, int depth) {
+  int i;
+
+  if(depth > 64)
+    return;
+  if(b->has_debug && b->debug.filename && b->byte_code_buf) {
+    const char* name = JS_AtomToCString(ctx, b->debug.filename);
+    int same = name && !strcmp(name, path);
+    if(name)
+      JS_FreeCString(ctx, name);
+    if(same) {
+      int pc;
+      for(pc = 0; pc < b->byte_code_len;) {
+        int line = find_line_num(ctx, b, pc, NULL), size = short_opcode_info(b->byte_code_buf[pc]).size;
+        if(line >= from && line <= to)
+          map[line - from] = 1;
+        pc += size > 0 ? size : 1;
+      }
+    }
+  }
+  for(i = 0; i < b->cpool_count; i++)
+    if(JS_VALUE_GET_TAG(b->cpool[i]) == JS_TAG_FUNCTION_BYTECODE)
+      js_debugger_collect_lines(ctx, JS_VALUE_GET_PTR(b->cpool[i]), path, from, to, map, depth + 1);
+}
+
+static JSFunctionBytecode*
+js_debugger_value_bytecode(JSValue v) {
+  if(JS_VALUE_GET_TAG(v) == JS_TAG_FUNCTION_BYTECODE)
+    return JS_VALUE_GET_PTR(v);
+  if(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && js_class_has_bytecode(JS_VALUE_GET_OBJ(v)->class_id))
+    return JS_VALUE_GET_OBJ(v)->u.func.function_bytecode;
+  return NULL;
+}
+
+JSValue
+js_debugger_breakpoint_locations(JSContext* ctx, const char* path, int from, int to) {
+  JSValue ret = JS_NewArray(ctx);
+  JSStackFrame* sf;
+  struct list_head* el;
+  uint8_t* map;
+  int i, n = 0;
+
+  if(to < from || to - from > 200000)
+    to = from;
+  map = js_mallocz(ctx, to - from + 1);
+  if(!map)
+    return ret;
+
+  for(sf = ctx->rt->current_stack_frame; sf; sf = sf->prev_frame) {
+    JSFunctionBytecode* b = js_debugger_value_bytecode(sf->cur_func);
+    if(b)
+      js_debugger_collect_lines(ctx, b, path, from, to, map, 0);
+  }
+  list_for_each(el, &ctx->loaded_modules) {
+    JSModuleDef* m = list_entry(el, JSModuleDef, link);
+    JSFunctionBytecode* b = js_debugger_value_bytecode(m->func_obj);
+    if(b)
+      js_debugger_collect_lines(ctx, b, path, from, to, map, 0);
+  }
+  for(i = 0; i <= to - from; i++)
+    if(map[i]) {
+      JSValue o = JS_NewObject(ctx);
+      JS_SetPropertyStr(ctx, o, "line", JS_NewInt32(ctx, from + i));
+      JS_SetPropertyUint32(ctx, ret, n++, o);
+    }
+  js_free(ctx, map);
+  return ret;
+}
+
+JSValue
+js_debugger_step_in_targets(JSContext* ctx, int frame, const uint8_t* cur_pc) {
+  JSValue ret = JS_NewArray(ctx);
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSFunctionBytecode* b;
+  const uint8_t* pc;
+  int line, offset, n = 0;
+
+  for(; sf && frame > 0; frame--)
+    sf = sf->prev_frame;
+  if(!sf || !(b = js_debugger_value_bytecode(sf->cur_func)) || !b->has_debug)
+    return ret;
+
+  pc = (cur_pc && sf == ctx->rt->current_stack_frame) ? cur_pc : sf->cur_pc;
+  line = find_line_num(ctx, b, pc - b->byte_code_buf - 1, NULL);
+  for(offset = 0; offset < b->byte_code_len;) {
+    int op = b->byte_code_buf[offset], size = short_opcode_info(op).size;
+    if((op == OP_call || op == OP_call_method || op == OP_call_constructor || op == OP_tail_call || op == OP_tail_call_method || op == OP_eval || op == OP_apply || op == OP_apply_eval ||
+        op == OP_call0 || op == OP_call1 || op == OP_call2 || op == OP_call3) &&
+       find_line_num(ctx, b, offset, NULL) == line) {
+      JSValue o = JS_NewObject(ctx);
+      char label[32];
+      snprintf(label, sizeof(label), "call %d on line %d", n + 1, line);
+      JS_SetPropertyStr(ctx, o, "id", JS_NewInt32(ctx, offset));
+      JS_SetPropertyStr(ctx, o, "line", JS_NewInt32(ctx, line));
+      JS_SetPropertyStr(ctx, o, "label", JS_NewString(ctx, label));
+      JS_SetPropertyUint32(ctx, ret, n++, o);
+    }
+    offset += size > 0 ? size : 1;
+  }
+  return ret;
+}
+
+int
+js_debugger_pc_offset(JSContext* ctx, const uint8_t* cur_pc) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSFunctionBytecode* b = sf ? js_debugger_value_bytecode(sf->cur_func) : NULL;
+  if(!b)
+    return -1;
+  return (int)((cur_pc ? cur_pc : sf->cur_pc) - b->byte_code_buf) - 1;
+}
+
+JSValue
+js_debugger_contexts(JSContext* ctx) {
+  JSValue ret = JS_NewArray(ctx);
+  struct list_head* el;
+  uint32_t n = 0;
+
+  list_for_each(el, &ctx->rt->context_list) {
+    JSContext* c = list_entry(el, JSContext, link);
+    JSValue o = JS_NewObject(ctx);
+    char name[32];
+    snprintf(name, sizeof(name), n ? "context %u" : "main", n);
+    JS_SetPropertyStr(ctx, o, "id", JS_NewInt64(ctx, (int64_t)c));
+    JS_SetPropertyStr(ctx, o, "name", JS_NewString(ctx, name));
+    JS_SetPropertyUint32(ctx, ret, n++, o);
+  }
+  return ret;
+}
+
 JSValue
 js_debugger_modules(JSContext* ctx) {
   JSValue ret = JS_NewArray(ctx);

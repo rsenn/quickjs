@@ -222,6 +222,7 @@ static void
 js_send_stopped_event(JSDebuggerInfo* info, const char* reason) {
   JSContext* ctx = info->debugging_ctx;
 
+  info->step_target_frame = NULL;
   JSValue event = JS_NewObject(ctx);
   // better thread id?
   JS_SetPropertyStr(ctx, event, "type", JS_NewString(ctx, "StoppedEvent"));
@@ -250,6 +251,15 @@ js_get_property_as_uint32(JSContext* ctx, JSValue obj, const char* property) {
   return ret;
 }
 
+static int
+js_debugger_request_has_arg(JSContext* ctx, JSValue request, const char* name) {
+  JSValue args = JS_GetPropertyStr(ctx, request, "args"), v = JS_GetPropertyStr(ctx, args, name);
+  int has = !JS_IsUndefined(v) && !JS_IsNull(v);
+  JS_FreeValue(ctx, v);
+  JS_FreeValue(ctx, args);
+  return has;
+}
+
 static void
 js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, JSValue request) {
   JSContext* ctx = info->ctx;
@@ -275,6 +285,46 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
     info->awaiting_frame = NULL;
     js_transport_send_response(info, request, JS_UNDEFINED);
     info->is_paused = 0;
+  } else if(strcmp("stepIn", command) == 0 && js_debugger_request_has_arg(ctx, request, "targetId")) {
+    /* run to the chosen call (see stepInTargets), then step into it */
+    JSValue args = JS_GetPropertyStr(ctx, request, "args");
+    info->step_target_offset = (int)js_get_property_as_uint32(ctx, args, "targetId");
+    info->step_target_frame = js_debugger_current_frame(ctx);
+    JS_FreeValue(ctx, args);
+    info->stepping = JS_DEBUGGER_STEP_CONTINUE;
+    info->step_over = js_debugger_current_location(ctx, state->cur_pc);
+    info->step_depth = js_debugger_stack_depth(ctx);
+    js_transport_send_response(info, request, JS_UNDEFINED);
+    info->is_paused = 0;
+  } else if(strcmp("stepInTargets", command) == 0) {
+    JSValue args = JS_GetPropertyStr(ctx, request, "args");
+    int frame = js_debugger_get_frame(ctx, args);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, js_debugger_step_in_targets(ctx, frame, state->cur_pc));
+  } else if(strcmp("breakpointLocations", command) == 0) {
+    JSValue args = JS_GetPropertyStr(ctx, request, "args");
+    JSValue path = JS_GetPropertyStr(ctx, args, "path");
+    const char* str = JS_IsString(path) ? JS_ToCString(ctx, path) : NULL;
+    int line = (int)js_get_property_as_uint32(ctx, args, "line");
+    int end = js_debugger_request_has_arg(ctx, request, "endLine") ? (int)js_get_property_as_uint32(ctx, args, "endLine") : line;
+    JSValue locations = str ? js_debugger_breakpoint_locations(ctx, str, line, end) : JS_NewArray(ctx);
+    if(str)
+      JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, path);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, locations);
+  } else if(strcmp("threads", command) == 0) {
+    JSValue list = js_debugger_contexts(ctx);
+    uint32_t i, n = js_get_property_as_uint32(ctx, list, "length");
+    for(i = 0; i < n; i++) {
+      JSValue o = JS_GetPropertyUint32(ctx, list, i), id = JS_GetPropertyStr(ctx, o, "id");
+      int64_t v = 0;
+      JS_ToInt64(ctx, &v, id);
+      JS_SetPropertyStr(ctx, o, "stopped", JS_NewBool(ctx, v == (int64_t)ctx));
+      JS_FreeValue(ctx, id);
+      JS_FreeValue(ctx, o);
+    }
+    js_transport_send_response(info, request, list);
   } else if(strcmp("stepIn", command) == 0) {
     info->stepping = JS_DEBUGGER_STEP_IN;
     info->step_over = js_debugger_current_location(ctx, state->cur_pc);
@@ -1158,6 +1208,17 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
 
   struct JSDebuggerLocation location;
   int depth;
+
+  // stepIn with a target: at the chosen call op of the frame, start stepping in
+  if(info->step_target_frame && info->step_target_frame == js_debugger_current_frame(ctx) && info->step_target_offset == js_debugger_pc_offset(ctx, cur_pc)) {
+    info->step_target_frame = NULL;
+    info->stepping = JS_DEBUGGER_STEP_IN;
+    info->step_over = js_debugger_current_location(ctx, cur_pc);
+    info->step_depth = js_debugger_stack_depth(ctx);
+    info->step_frame = js_debugger_current_frame(ctx);
+    info->step_wait = 0;
+    info->awaiting_frame = NULL;
+  }
 
   // perform stepping checks prior to the breakpoint check
   // as those need to preempt breakpoint behavior to skip their last

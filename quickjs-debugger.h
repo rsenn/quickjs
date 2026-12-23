@@ -76,6 +76,9 @@ typedef struct JSDebuggerInfo {
   void* awaiting_frame;
   // the stepped frame awaited: ignore stepping until it is resumed
   int step_wait;
+  // stepIn with a target: run until the call op at step_target_offset of step_target_frame, then step in
+  void* step_target_frame;
+  int step_target_offset;
 } JSDebuggerInfo;
 
 void js_debugger_new_context(JSContext* ctx);
@@ -112,6 +115,15 @@ JSDebuggerInfo* js_debugger_info(JSRuntime* rt);
 uint32_t js_debugger_stack_depth(JSContext* ctx);
 void* js_debugger_current_frame(JSContext* ctx);
 const uint8_t* js_debugger_current_pc(JSContext* ctx);
+
+// lines in [from,to] of the functions known for that file (frames, modules, their nested functions) that have code: [{line}]
+JSValue js_debugger_breakpoint_locations(JSContext* ctx, const char* path, int from, int to);
+// call sites on the line of a frame (0 = top, at cur_pc): [{id (pc offset), line, label}]
+JSValue js_debugger_step_in_targets(JSContext* ctx, int frame, const uint8_t* cur_pc);
+// offset of the opcode just fetched (cur_pc, or the frame's pc when NULL) in its function
+int js_debugger_pc_offset(JSContext* ctx, const uint8_t* cur_pc);
+// the contexts of the runtime: [{id, name}] (id as in ThreadEvent)
+JSValue js_debugger_contexts(JSContext* ctx);
 
 // array of {name, native} of the modules loaded in the context
 JSValue js_debugger_modules(JSContext* ctx);
