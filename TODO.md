@@ -25,44 +25,44 @@ Engine protocol rules agreed so far:
 
 ### Group 1: breakpoints and exceptions (do first)
 
-1. [~] **Conditional breakpoints** (E+A). E: on a pc hit, find the record for the current line,
+1. [x] **Conditional breakpoints** (E+A). E: on a pc hit, find the record for the current line,
    evaluate `condition` in frame 0 with `js_debugger_evaluate`, stop only if truthy (error: stop).
    A: advertise `supportsConditionalBreakpoints`, pass `condition` through.
-2. [~] **Hit counts** (E+A). E: count hits after the condition passes; `hitCondition` syntax of
+2. [x] **Hit counts** (E+A). E: count hits after the condition passes; `hitCondition` syntax of
    VS Code: `N`, `==N`, `>N`, `>=N`, `<N`, `<=N`, `%N`. A: `supportsHitConditionalBreakpoints`,
    pass `hitCondition`. Counters survive a re-send of the same breakpoints.
-3. [~] **Uncaught-only exceptions** (E+A). E: in `js_debugger_exception`, decide "caught" by
+3. [x] **Uncaught-only exceptions** (E+A). E: in `js_debugger_exception`, decide "caught" by
    scanning the frames' value stacks for a `JS_TAG_CATCH_OFFSET` entry (check `JSStackFrame`
    for `cur_sp`); new `stopOnException` field (`uncaughtOnly`). Known limits: a throw in an async
    function counts as uncaught, `finally` counts as caught. A: second filter `uncaught`
    ("Uncaught Exceptions"), `supportsExceptionOptionsRequest` / `exceptionOptions` break modes
    (`never|always|unhandled|userUnhandled`).
-4. [~] **exceptionInfo** (E+A). E: keep the thrown value of the last exception stop; new request
+4. [x] **exceptionInfo** (E+A). E: keep the thrown value of the last exception stop; new request
    returning `{exceptionId, description, breakMode, details{message,typeName,stackTrace}}`.
    A: `supportsExceptionInfoRequest`, map the request.
-5. [~] **Function breakpoints** (E done, A open). E: breakpoint by function name (match on function name atom
+5. [x] **Function breakpoints** (E+A). E: breakpoint by function name (match on function name atom
    at function entry, filename:line reported back). A: `setFunctionBreakpoints`,
    `supportsFunctionBreakpoints`.
 
 ### Group 2: variables and sources
 
-6. [~] **setVariable / setExpression** (E+A). E: write path for locals, closure vars and object
+6. [x] **setVariable / setExpression** (E+A). E: write path for locals, closure vars and object
    properties (`variablesReference` -> pointer in `variable_pointers`), reuse `js_debugger_eval`
    with an assignment for locals; report the new value and type. A: `supportsSetVariable`,
    `supportsSetExpression`.
-7. [~] **source / loadedSources** (E+A). E: request returning the text of a function's source
+7. [x] **source / loadedSources** (E+A). E: request returning the text of a function's source
    (`JS_GetScriptOrModuleName`/function `source` bytes when the file does not exist: eval'd code,
    bundled or compiled-in modules via qjsc), a `sourceReference` id per such script. A: `source`
    request, `loadedSources` request + `loadedSource` events, `supportsLoadedSourcesRequest`.
-8. [~] **modules** (E+A). E: list of loaded module names with paths (`JS_GetModuleName` walk of
+8. [x] **modules** (E+A). E: list of loaded module names with paths (`JS_GetModuleName` walk of
    `rt->loaded_modules`). A: `modules` request, `module` events, `supportsModulesRequest`.
-9. [ ] **Output events** (A, small E). Forward the debuggee's stdout/stderr (spawned mode: pipe;
+9. [x] **Output events** (A, small E). Forward the debuggee's stdout/stderr (spawned mode: pipe;
    attached mode: not available) as `output` events with category stdout/stderr; log points
    already use the console category. `console.log` capture needs no engine change when spawned.
 
 ### Group 3: execution control
 
-10. [~] **Threads / thread events** (A, E exists). The engine already sends `ThreadEvent`
+10. [x] **Threads / thread events** (A, E exists). The engine already sends `ThreadEvent`
     (new/exited per JSContext); make the adapter forward them and answer `threads` with all live
     contexts; `stackTrace`/`scopes`/`evaluate` take `threadId` and the engine switches `info->ctx`.
 11. [~] **stepInTargets / gotoTargets / goto** (E+A). E: list call sites on the current line
@@ -74,9 +74,9 @@ Engine protocol rules agreed so far:
 12. [-] **restartFrame** (E+A). E: only safe for the top frame of a plain (non-generator,
     non-async) function with no pending try blocks: unwind to the call and re-invoke; refuse
     otherwise. A: `supportsRestartFrame`. Lower priority, may be dropped if too fragile.
-13. [ ] **restart** (A). Terminate and relaunch the launch configuration; no engine work.
+13. [x] **restart** (A). Terminate and relaunch the launch configuration; no engine work.
     `supportsRestartRequest`.
-14. [~] **Breakpoint locations** (E+A). E: given a file and line range, return the lines that
+14. [x] **Breakpoint locations** (E+A). E: given a file and line range, return the lines that
     have code (reuse the pc2line walk of `js_debugger_check_breakpoint`). A: `breakpointLocations`
     + `supportsBreakpointLocationsRequest`; also lets `setBreakpoints` report `verified:false`
     with a moved line instead of silently not binding.
@@ -109,6 +109,12 @@ Engine protocol rules agreed so far:
 
 ### Status
 
+- Groups 1 and 2 (items 1-9): done on both sides (engine patches 011-013 pushed; adapter in the qjs-debugger
+  repo, tests pass, adapter commit is the user's).
+- Group 3: done on both sides (engine patch 014 pushed; adapter reported done and tested, uncommitted in the
+  qjs-debugger repo): items 10, 13, 14, and 11 without goto. Still `[~]`: 11 (`gotoTargets`/`goto`
+  postponed, see below); 12 is dropped. Not verified: a second JSContext (multi-entry `threads`),
+  restart with stopOnEntry, breakpointLocations fallback.
 - Items 1-4, engine side: done and tested with a raw protocol client, in
   `patches/011-debugger-conditions-exceptions.patch` (uncommitted). Messages: breakpoint records may
   carry `condition` and `hitCondition`; `stopOnException` takes an extra `uncaughtOnly`; new request
