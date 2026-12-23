@@ -49,6 +49,9 @@ typedef struct JSDebuggerInfo {
   void* transport_udata;
 
   JSValue breakpoints;
+  /* source text of compiled scripts/modules by file name (see js_debugger_keep_source) */
+  int has_sources;
+  JSValue sources;
   /* function breakpoints: array of {name, condition, hitCondition, hits} */
   int has_function_breakpoints;
   JSValue function_breakpoints;
@@ -81,7 +84,9 @@ void js_debugger_check(JSContext* ctx, const uint8_t* pc);
 void js_debugger_exception(JSContext* ctx, JSValueConst exception);
 void js_debugger_exception_stop(JSContext* ctx, JSValueConst exception);
 void js_debugger_poll_signal(JSContext* ctx);
+void js_debugger_keep_source(JSContext* ctx, const char* filename, const char* input, size_t input_len);
 void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
+void js_debugger_free_sources(JSRuntime* rt, JSDebuggerInfo* info);
 
 void
 js_debugger_attach(JSContext* ctx,
@@ -107,6 +112,9 @@ JSDebuggerInfo* js_debugger_info(JSRuntime* rt);
 uint32_t js_debugger_stack_depth(JSContext* ctx);
 void* js_debugger_current_frame(JSContext* ctx);
 const uint8_t* js_debugger_current_pc(JSContext* ctx);
+
+// array of {name, native} of the modules loaded in the context
+JSValue js_debugger_modules(JSContext* ctx);
 
 // name of the function whose first opcode is at cur_pc (JS_ATOM_NULL if not at a function entry)
 JSAtom js_debugger_entry_function_name(JSContext* ctx, const uint8_t* cur_pc);

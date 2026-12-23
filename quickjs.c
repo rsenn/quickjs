@@ -2414,6 +2414,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 {
 #ifdef QUICKJS_DEBUGGER
     js_debugger_free(rt, &rt->debugger_info);
+js_debugger_free_sources(rt, &rt->debugger_info);
 #endif
 
     struct list_head *el, *el1;
@@ -37253,6 +37254,9 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     push_scope(s); /* body scope */
     fd->body_scope = fd->scope_level;
 
+#ifdef QUICKJS_DEBUGGER
+    js_debugger_keep_source(ctx, filename, input, input_len);
+#endif
     err = js_parse_program(s);
     if (err) {
     fail:
@@ -61354,6 +61358,22 @@ js_debugger_unwind(JSContext* ctx, JSStackFrame* sf, JSValue* sp, JSValue* stack
 JSDebuggerInfo*
 js_debugger_info(JSRuntime* rt) {
   return &rt->debugger_info;
+}
+
+JSValue
+js_debugger_modules(JSContext* ctx) {
+  JSValue ret = JS_NewArray(ctx);
+  struct list_head* el;
+  uint32_t n = 0;
+
+  list_for_each(el, &ctx->loaded_modules) {
+    JSModuleDef* m = list_entry(el, JSModuleDef, link);
+    JSValue o = JS_NewObject(ctx);
+    JS_SetPropertyStr(ctx, o, "name", JS_AtomToString(ctx, m->module_name));
+    JS_SetPropertyStr(ctx, o, "native", JS_NewBool(ctx, m->init_func != NULL));
+    JS_SetPropertyUint32(ctx, ret, n++, o);
+  }
+  return ret;
 }
 
 JSAtom

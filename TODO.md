@@ -46,15 +46,15 @@ Engine protocol rules agreed so far:
 
 ### Group 2: variables and sources
 
-6. [ ] **setVariable / setExpression** (E+A). E: write path for locals, closure vars and object
+6. [~] **setVariable / setExpression** (E+A). E: write path for locals, closure vars and object
    properties (`variablesReference` -> pointer in `variable_pointers`), reuse `js_debugger_eval`
    with an assignment for locals; report the new value and type. A: `supportsSetVariable`,
    `supportsSetExpression`.
-7. [ ] **source / loadedSources** (E+A). E: request returning the text of a function's source
+7. [~] **source / loadedSources** (E+A). E: request returning the text of a function's source
    (`JS_GetScriptOrModuleName`/function `source` bytes when the file does not exist: eval'd code,
    bundled or compiled-in modules via qjsc), a `sourceReference` id per such script. A: `source`
    request, `loadedSources` request + `loadedSource` events, `supportsLoadedSourcesRequest`.
-8. [ ] **modules** (E+A). E: list of loaded module names with paths (`JS_GetModuleName` walk of
+8. [~] **modules** (E+A). E: list of loaded module names with paths (`JS_GetModuleName` walk of
    `rt->loaded_modules`). A: `modules` request, `module` events, `supportsModulesRequest`.
 9. [ ] **Output events** (A, small E). Forward the debuggee's stdout/stderr (spawned mode: pipe;
    attached mode: not available) as `output` events with category stdout/stderr; log points
@@ -122,5 +122,17 @@ Engine protocol rules agreed so far:
   (`A.b` also matches `b`); stop reason `"function breakpoint"`. The engine cannot report
   verified/line back (the function may not be loaded yet): the adapter answers `verified:true`.
   When a line breakpoint is on the entry line, it wins and the function breakpoint is not counted.
+- Items 6-8, engine side: done and tested with a raw client, `patches/013-debugger-variables-sources-modules.patch`
+  (uncommitted). Engine requests (same envelope as evaluate): `setVariable` {variablesReference, name,
+  value, frameId?} (scope references assign by evaluating `name = (value)` in that frame, object
+  references set the property; the value is an expression), `setExpression` {frameId, expression, value},
+  both answer {value,type,variablesReference} or {error}; `modules` -> [{name,native}] (loaded modules of
+  the stopped context); `loadedSources` -> [{path,hasContent}]; `source` {path} -> {content} or {error}.
+  Source text is kept only when QUICKJS_DEBUG_KEEP_SOURCE, QUICKJS_DEBUG_ADDRESS or
+  QUICKJS_DEBUG_LISTEN_ADDRESS is set at startup (one copy per compiled script/module), so a process
+  attached later via SIGUSR1 serves `source` only with QUICKJS_DEBUG_KEEP_SOURCE=1. Not done: engine
+  events `module`/`loadedSource` (clients re-request), `this`/`<exception>` cannot be assigned.
+  Open for 6-8: adapter side (A), sourceReference mapping for frames whose file does not exist, tests.
+- Item 9 (output events): adapter only, not started.
 - Rest: nothing started. When picking up: mark the item `[~]` (in progress), keep this list current,
   delete finished items when the patch is committed.
