@@ -50,6 +50,16 @@ typedef struct JSDebuggerInfo {
 
   JSValue breakpoints;
   int exception_breakpoint;
+  /* frame and pc of the previous check: the first opcode of a function is checked twice */
+  void* last_check_frame;
+  const uint8_t* last_check_pc;
+  /* stop only on exceptions nothing will catch (decided while unwinding) */
+  int exception_uncaught_only;
+  /* a throw was seen and it is not known yet whether it is caught */
+  int exception_pending;
+  /* the exception of the last exception stop (for exceptionInfo) */
+  int has_last_exception;
+  JSValue last_exception;
   uint32_t breakpoints_dirty_counter;
   int stepping;
   JSDebuggerLocation step_over;
@@ -65,7 +75,8 @@ typedef struct JSDebuggerInfo {
 void js_debugger_new_context(JSContext* ctx);
 void js_debugger_free_context(JSContext* ctx);
 void js_debugger_check(JSContext* ctx, const uint8_t* pc);
-void js_debugger_exception(JSContext* ctx);
+void js_debugger_exception(JSContext* ctx, JSValueConst exception);
+void js_debugger_exception_stop(JSContext* ctx, JSValueConst exception);
 void js_debugger_poll_signal(JSContext* ctx);
 void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
 
@@ -92,6 +103,7 @@ JSDebuggerInfo* js_debugger_info(JSRuntime* rt);
 // but would be clunky and require stack string parsing.
 uint32_t js_debugger_stack_depth(JSContext* ctx);
 void* js_debugger_current_frame(JSContext* ctx);
+const uint8_t* js_debugger_current_pc(JSContext* ctx);
 JSValue js_debugger_build_backtrace(JSContext* ctx, const uint8_t* cur_pc);
 JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* cur_pc);
 

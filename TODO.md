@@ -1,0 +1,120 @@
+# TODO
+
+(The older free-form list is in `TODO`.)
+
+## Debugger: close the DAP feature gaps
+
+Gaps found by comparing the adapter (`~/Sources/qjs-debugger/vscode-dap.js`) and the engine
+(`quickjs-debugger.c`, hooks in `quickjs.c`) with the DAP spec. Currently supported: initialize,
+launch, attach, configurationDone, disconnect, terminate, threads, setBreakpoints (+ log points),
+setExceptionBreakpoints (one filter "exceptions", on/off), stackTrace, scopes, variables,
+completions, evaluate, continue, pause, next, stepIn, stepOut.
+
+Split of work: **E** = engine side (this repo: `quickjs-debugger.c/.h`, `quickjs.c`, new patch in
+`patches/`), **A** = adapter side (qjs-debugger repo, `vscode-dap.js`, `server-adapter.js`,
+`debugger.js`, README, `test/run.sh`; ask the `qjs-debugger` session). Every item needs a test and a
+README/doc line. Do the engine part first, then the adapter part, one patch per group.
+
+Engine protocol rules agreed so far:
+- Breakpoint records keep the whole DAP object (`line`, `condition`, `hitCondition`, `logMessage`);
+  the engine keeps per-record state (`hits`) on the record and carries it over when the same line is
+  re-sent by `setBreakpoints`.
+- New engine messages are additive; old adapters keep working (`stopOnException` stays a boolean).
+- Evaluation inside a stop check must not re-enter the debugger (`is_debugging` guard) and an
+  exception in a condition means "stop".
+
+### Group 1: breakpoints and exceptions (do first)
+
+1. [~] **Conditional breakpoints** (E+A). E: on a pc hit, find the record for the current line,
+   evaluate `condition` in frame 0 with `js_debugger_evaluate`, stop only if truthy (error: stop).
+   A: advertise `supportsConditionalBreakpoints`, pass `condition` through.
+2. [~] **Hit counts** (E+A). E: count hits after the condition passes; `hitCondition` syntax of
+   VS Code: `N`, `==N`, `>N`, `>=N`, `<N`, `<=N`, `%N`. A: `supportsHitConditionalBreakpoints`,
+   pass `hitCondition`. Counters survive a re-send of the same breakpoints.
+3. [~] **Uncaught-only exceptions** (E+A). E: in `js_debugger_exception`, decide "caught" by
+   scanning the frames' value stacks for a `JS_TAG_CATCH_OFFSET` entry (check `JSStackFrame`
+   for `cur_sp`); new `stopOnException` field (`uncaughtOnly`). Known limits: a throw in an async
+   function counts as uncaught, `finally` counts as caught. A: second filter `uncaught`
+   ("Uncaught Exceptions"), `supportsExceptionOptionsRequest` / `exceptionOptions` break modes
+   (`never|always|unhandled|userUnhandled`).
+4. [~] **exceptionInfo** (E+A). E: keep the thrown value of the last exception stop; new request
+   returning `{exceptionId, description, breakMode, details{message,typeName,stackTrace}}`.
+   A: `supportsExceptionInfoRequest`, map the request.
+5. [ ] **Function breakpoints** (E+A). E: breakpoint by function name (match on function name atom
+   at function entry, filename:line reported back). A: `setFunctionBreakpoints`,
+   `supportsFunctionBreakpoints`.
+
+### Group 2: variables and sources
+
+6. [ ] **setVariable / setExpression** (E+A). E: write path for locals, closure vars and object
+   properties (`variablesReference` -> pointer in `variable_pointers`), reuse `js_debugger_eval`
+   with an assignment for locals; report the new value and type. A: `supportsSetVariable`,
+   `supportsSetExpression`.
+7. [ ] **source / loadedSources** (E+A). E: request returning the text of a function's source
+   (`JS_GetScriptOrModuleName`/function `source` bytes when the file does not exist: eval'd code,
+   bundled or compiled-in modules via qjsc), a `sourceReference` id per such script. A: `source`
+   request, `loadedSources` request + `loadedSource` events, `supportsLoadedSourcesRequest`.
+8. [ ] **modules** (E+A). E: list of loaded module names with paths (`JS_GetModuleName` walk of
+   `rt->loaded_modules`). A: `modules` request, `module` events, `supportsModulesRequest`.
+9. [ ] **Output events** (A, small E). Forward the debuggee's stdout/stderr (spawned mode: pipe;
+   attached mode: not available) as `output` events with category stdout/stderr; log points
+   already use the console category. `console.log` capture needs no engine change when spawned.
+
+### Group 3: execution control
+
+10. [ ] **Threads / thread events** (A, E exists). The engine already sends `ThreadEvent`
+    (new/exited per JSContext); make the adapter forward them and answer `threads` with all live
+    contexts; `stackTrace`/`scopes`/`evaluate` take `threadId` and the engine switches `info->ctx`.
+11. [ ] **stepInTargets / gotoTargets / goto** (E+A). E: list call sites on the current line
+    (decode `OP_call*` positions via pc2line) for `stepInTargets`; `goto` = set the frame's
+    `cur_pc` to the pc of a line in the same function (only same-frame, only when the stack depth
+    at the target equals the current one). A: the three requests and capabilities
+    (`supportsStepInTargetsRequest`, `supportsGotoTargetsRequest`). Also run-to-cursor in the
+    adapter via a temporary one-shot breakpoint (no engine change).
+12. [ ] **restartFrame** (E+A). E: only safe for the top frame of a plain (non-generator,
+    non-async) function with no pending try blocks: unwind to the call and re-invoke; refuse
+    otherwise. A: `supportsRestartFrame`. Lower priority, may be dropped if too fragile.
+13. [ ] **restart** (A). Terminate and relaunch the launch configuration; no engine work.
+    `supportsRestartRequest`.
+14. [ ] **Breakpoint locations** (E+A). E: given a file and line range, return the lines that
+    have code (reuse the pc2line walk of `js_debugger_check_breakpoint`). A: `breakpointLocations`
+    + `supportsBreakpointLocationsRequest`; also lets `setBreakpoints` report `verified:false`
+    with a moved line instead of silently not binding.
+
+### Group 4: low level (last, probably partial)
+
+15. [ ] **disassemble** (E+A). E: dump the opcodes of the frame's function with pc and line
+    (reuse `dump_byte_code`'s tables from `quickjs-opcode.h`). A: `disassemble` request,
+    `supportsDisassembleRequest`, `instructionReference` in `stackTrace` frames.
+16. [ ] **instruction breakpoints** (E+A). E: breakpoints by pc offset (`debugger.breakpoints[pc]`
+    already is a per-pc array). A: `setInstructionBreakpoints`, depends on 15.
+17. [ ] **readMemory / writeMemory** (E+A). E: only for `ArrayBuffer`/`TypedArray` backing
+    stores addressed by `memoryReference` from `variables`; bounds checked. A: the two requests,
+    `supportsReadMemoryRequest`, `supportsWriteMemoryRequest`.
+18. [ ] **Data breakpoints** (E+A). E: watch an object property: wrap `JS_SetProperty`/shape
+    change hook for one `(object, atom)` pair (needs a hook in `quickjs.c` property set paths,
+    off by default so the hot path stays fast). A: `dataBreakpointInfo`, `setDataBreakpoints`,
+    `supportsDataBreakpoints`.
+
+### Order and rules
+
+- Order: 1-4 (one engine patch `patches/011-debugger-conditions-exceptions.patch`), 5-9, 10-14,
+  15-18. Each group: engine patch first, adapter change second, tests in both repos, then the
+  adapter's capabilities list is updated in the same change as the request handler (never
+  advertise what is not handled).
+- The SIGUSR1 attach (patch 010) must keep working: new engine messages may only be sent after
+  the client has used them (no new unsolicited events by default).
+- Decide before 6, 17, 18 whether the engine protocol gets a version/capabilities handshake
+  (`{"type":"capabilities"}` request) so a new adapter can detect an old engine.
+
+### Status
+
+- Items 1-4, engine side: done and tested with a raw protocol client, in
+  `patches/011-debugger-conditions-exceptions.patch` (uncommitted). Messages: breakpoint records may
+  carry `condition` and `hitCondition`; `stopOnException` takes an extra `uncaughtOnly`; new request
+  `exceptionInfo` (body: exceptionId, description, breakMode, details{typeName,message,stackTrace}).
+  Uncaught-only stops where the exception escapes (outermost frame, stack of the throw is in
+  `details.stackTrace`), not at the throw site. Still to do for 1-4: the adapter side (A) and
+  a regression test in the repo. Item 5 (function breakpoints) not started.
+- Rest: nothing started. When picking up: mark the item `[~]` (in progress), keep this list current,
+  delete finished items when the patch is committed.

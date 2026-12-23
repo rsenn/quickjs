@@ -53,6 +53,8 @@
 
 #ifdef QUICKJS_DEBUGGER
 #include "quickjs-debugger.h"
+struct JSStackFrame;
+static void js_debugger_unwind(JSContext* ctx, struct JSStackFrame* sf, JSValue* sp, JSValue* stack_buf, const uint8_t* pc);
 #endif
 
 #define OPTIMIZE         1
@@ -7378,7 +7380,7 @@ JSValue JS_Throw(JSContext *ctx, JSValue obj)
     rt->current_exception = obj;
     rt->current_exception_is_uncatchable = FALSE;
 #ifdef QUICKJS_DEBUGGER
-    js_debugger_exception(ctx);
+    js_debugger_exception(ctx, obj);
 #endif
     return JS_EXCEPTION;
 }
@@ -20627,6 +20629,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
  exception:
+#ifdef QUICKJS_DEBUGGER
+    if (unlikely(rt->debugger_info.exception_pending) && !rt->current_exception_is_uncatchable)
+        js_debugger_unwind(ctx, sf, sp, stack_buf, pc);
+#endif
     if (is_backtrace_needed(ctx, rt->current_exception)) {
         /* add the backtrace information now (it is not done
            before if the exception happens in a bytecode
@@ -61319,9 +61325,41 @@ js_debugger_current_location(JSContext* ctx, const uint8_t* cur_pc) {
   return location;
 }
 
+/* called while an exception unwinds a bytecode frame with a throw pending
+   (stop on uncaught exceptions only): a catch offset on the frame's value
+   stack means it is caught; no handler here and no bytecode caller means
+   nothing will catch it, so stop now (the frame is still on the stack) */
+static void
+js_debugger_unwind(JSContext* ctx, JSStackFrame* sf, JSValue* sp, JSValue* stack_buf, const uint8_t* pc) {
+  JSRuntime* rt = ctx->rt;
+  JSValue* p;
+  JSStackFrame* f;
+
+  for(p = stack_buf; p < sp; p++)
+    if(JS_VALUE_GET_TAG(*p) == JS_TAG_CATCH_OFFSET && JS_VALUE_GET_INT(*p) != 0) {
+      rt->debugger_info.exception_pending = 0;
+      return;
+    }
+
+  for(f = sf->prev_frame; f; f = f->prev_frame) {
+    if(JS_VALUE_GET_TAG(f->cur_func) == JS_TAG_OBJECT && js_class_has_bytecode(JS_VALUE_GET_OBJ(f->cur_func)->class_id))
+      return;
+  }
+
+  rt->debugger_info.exception_pending = 0;
+  sf->cur_pc = pc;
+  js_debugger_exception_stop(ctx, rt->current_exception);
+}
+
 JSDebuggerInfo*
 js_debugger_info(JSRuntime* rt) {
   return &rt->debugger_info;
+}
+
+const uint8_t*
+js_debugger_current_pc(JSContext* ctx) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  return sf ? sf->cur_pc : NULL;
 }
 
 void*
