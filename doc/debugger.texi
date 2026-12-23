@@ -136,6 +136,8 @@ Line breakpoints of one file (@pxref{Breakpoints}).
 Function breakpoints (@pxref{Function breakpoints}).
 @item stopOnException
 Exception breakpoints (@pxref{Exception breakpoints}).
+@item instructionBreakpoints
+Breakpoints at a bytecode offset (@pxref{Instruction breakpoints}).
 @end table
 
 Breakpoint messages may be sent at any time while the engine reads (that is,
@@ -162,6 +164,8 @@ reports. @var{R} is one of:
 @item @code{pause} @tab answer to a @code{pause} request
 @item @code{step} @tab end of @code{next} or @code{stepOut}
 @item @code{stepIn} @tab end of @code{stepIn}, also @code{stepIn} with @code{targetId}
+@item @code{instruction breakpoint} @tab an instruction breakpoint (@pxref{Instruction breakpoints})
+@item @code{data breakpoint} @tab a watched property changed (@pxref{Data breakpoints})
 @end multitable
 
 @item ThreadEvent
@@ -264,6 +268,46 @@ Known limits of @code{uncaughtOnly}: a throw inside an async function counts
 as uncaught (the promise machinery catches it); an exception in a
 @code{try}/@code{finally} counts as caught.
 
+@section Instruction breakpoints
+@anchor{Instruction breakpoints}
+
+A breakpoint at a bytecode offset of one function (see @code{disassemble}):
+
+@example
+@{"type":"instructionBreakpoints",
+ "breakpoints":[@{"filename":"/w/t.js","function":"f","line":1,
+                 "offset":23,"hitCondition":"2"@}]@}
+@end example
+
+Replaces the whole list. The engine stops before the instruction at
+@code{offset} runs, in the function whose file name, name and first line match
+(@code{disassemble} returns exactly these three). A key that is left out is not
+compared. @code{condition} and @code{hitCondition} work as for line breakpoints;
+counters are carried over by @code{filename}, @code{function} and
+@code{offset}. Stop reason @code{instruction breakpoint}. Unlike line
+breakpoints these also fire inside the line a @code{continue} or step started
+on, so several instruction breakpoints on one line work.
+
+@section Data breakpoints
+@anchor{Data breakpoints}
+
+A data breakpoint watches one own property of an object (or one global
+variable) and stops when its value changes, is added or is deleted. Setting
+one is a two step affair, see @code{dataBreakpointInfo} and
+@code{setDataBreakpoints} in @ref{Requests}.
+
+The engine does not hook the property write paths. While at least one watch
+is active the per-opcode check compares the property with a snapshot, which
+catches every kind of write (including the ones made by native code) at the
+cost of a lookup per opcode, and nothing when no watch is set. Consequences:
+the stop is reported before the next opcode after the write (usually the next
+line), not inside the writing instruction; a value that is changed and put
+back between two checks is not seen; only data properties of ordinary objects
+and arrays can be watched, not accessors, proxies, typed array elements or
+lazily initialized built-in properties; local variables of a frame cannot be
+watched (they are not object properties). A watch keeps its object alive until
+it is replaced. Stop reason @code{data breakpoint}.
+
 @chapter Requests
 @anchor{Requests}
 
@@ -298,8 +342,9 @@ Not a resume: answers at once and sends a @code{StoppedEvent} with reason
 @table @code
 @item stackTrace
 No args. Answer: array of frames
-@code{@{id,name,filename,line@}}, top frame first. Native frames have name
-@code{(native)} and no filename.
+@code{@{id,name,filename,line,pc@}}, top frame first. @code{pc} is the bytecode
+offset of the instruction being executed (frame 0) or of the call in progress
+(callers). Native frames have name @code{(native)} and no filename, line or pc.
 
 @item scopes
 Args @code{@{frameId@}}. Answer: three scopes
@@ -312,7 +357,8 @@ Args @code{@{variablesReference,filter?,start?,count?@}}. Answer: array of
 @code{@{name,value,type,variablesReference,indexedVariables?@}}. @code{type}
 is @code{string integer float boolean null undefined object}. An object has a
 @code{variablesReference} greater than 0 that can be expanded; arrays carry
-@code{indexedVariables} and the value @code{Array (n)}. Only the filter
+@code{indexedVariables} and the value @code{Array (n)}. An @code{ArrayBuffer}, @code{SharedArrayBuffer}, typed array or @code{DataView} also has a
+@code{memoryReference} (equal to its @code{variablesReference}). Only the filter
 @code{indexed} (with @code{start} and @code{count}) is supported; any other
 filter returns all own string and symbol properties. References handed out in
 a stop are valid only until the program resumes.
@@ -343,6 +389,54 @@ No args. Describes the last exception stop. Answer:
  "details":@{"typeName":..,"message":..,"stackTrace":..@}@}
 @end example
 @code{exceptionId} is @code{none} when no exception stop happened.
+@end table
+
+@section Low level
+
+@table @code
+@item disassemble
+Args @code{@{frameId@}}. Answer: the function of that frame
+@example
+@{"name":"f","filename":"/w/t.js","line":1,"current":23,
+ "instructions":[@{"offset":23,"line":4,"bytes":"9b","instruction":"add"@},...]@}
+@end example
+@code{current} is the offset of the instruction being executed (frame 0) or of
+the call in progress (callers), @code{-1} if unknown. @code{instruction} is the
+opcode name and its operands: jump targets are absolute offsets, atoms,
+locals, arguments and closure variables are named, constants are shown for
+numbers and short strings. @code{bytes} are the first 10 bytes in hex. A
+native frame answers an object with no @code{name} and no instructions.
+
+@item readMemory
+Args @code{@{memoryReference,offset?,count@}}. Reads from the bytes of an
+@code{ArrayBuffer}, @code{SharedArrayBuffer}, typed array (its viewed range) or
+@code{DataView} that a @code{variables} answer gave a @code{memoryReference}
+for. Answer @code{@{offset,size,data,unreadableBytes@}}: @code{data} is
+base64, @code{size} the length of the region, @code{unreadableBytes} the part
+of @code{count} beyond its end. @code{@{error@}} for an unknown reference or a
+detached buffer. References are valid only until the program resumes.
+
+@item writeMemory
+Args @code{@{memoryReference,offset?,data@}} (base64). Answer
+@code{@{bytesWritten@}}. A write that does not fit in the region is refused as a
+whole with @code{@{error@}}.
+
+@item dataBreakpointInfo
+Args @code{@{variablesReference,name@}}. @code{variablesReference} is the
+Global scope or an object reference from @code{variables}. Answer
+@code{@{dataId,description,accessTypes:["write"],canPersist:false@}}, or
+@code{dataId:null} and a @code{description} that says why the property cannot be
+watched. A @code{dataId} is a string; asking again for the same object and
+name gives the same id. It is valid until the program resumes, unless a
+@code{setDataBreakpoints} made it active.
+
+@item setDataBreakpoints
+Args @code{@{breakpoints:[@{dataId,condition?,hitCondition?@}]@}}. Replaces the set
+of active data breakpoints: a @code{dataId} that is not in the list is
+deactivated. Active ones keep their @code{dataId} across resumes, so a client
+adds a watch by sending the old ids and the new one. Answer
+@code{[@{verified,message?@}]}, one per entry. Counters are kept for an active
+watch with the same @code{hitCondition}.
 @end table
 
 @section Sources and modules
@@ -392,9 +486,10 @@ The interpreter keeps the pc in a local variable and the stack depth at a
 jump target is not known at run time (it would corrupt the stack).
 @item @code{restartFrame}
 Needs unwinding the C stack of nested calls.
-@item @code{disassemble}, instruction breakpoints, @code{readMemory},
-@code{writeMemory}, data breakpoints
-Not started.
+@item stepping by instruction (@code{granularity} @code{instruction})
+Not implemented; @code{next} and @code{stepIn} step by line.
+@item watching frame locals
+Data breakpoints need an object to look at.
 @item @code{module} and @code{loadedSource} events
 Clients re-request the lists.
 @end table

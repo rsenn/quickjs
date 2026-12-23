@@ -79,6 +79,13 @@ typedef struct JSDebuggerInfo {
   // stepIn with a target: run until the call op at step_target_offset of step_target_frame, then step in
   void* step_target_frame;
   int step_target_offset;
+  /* instruction breakpoints: array of {filename, function, line, offset, condition, hitCondition, hits} */
+  int has_instruction_breakpoints;
+  JSValue instruction_breakpoints;
+  /* data breakpoints (watched own properties, found by comparing a snapshot at every check) */
+  struct JSDebuggerWatch* watches;
+  int watch_count;
+  uint32_t watch_next_id;
 } JSDebuggerInfo;
 
 void js_debugger_new_context(JSContext* ctx);
@@ -124,6 +131,11 @@ JSValue js_debugger_step_in_targets(JSContext* ctx, int frame, const uint8_t* cu
 int js_debugger_pc_offset(JSContext* ctx, const uint8_t* cur_pc);
 // the contexts of the runtime: [{id, name}] (id as in ThreadEvent)
 JSValue js_debugger_contexts(JSContext* ctx);
+JSValue js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc);
+int js_debugger_function_identity(JSContext* ctx, JSAtom* filename, JSAtom* name, int* line);
+int js_debugger_memory(JSContext* ctx, JSValueConst obj, uint8_t** pdata, size_t* plen);
+int js_debugger_watch_read(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValue* out);
+int js_debugger_same_value(JSContext* ctx, JSValueConst a, JSValueConst b);
 
 // array of {name, native} of the modules loaded in the context
 JSValue js_debugger_modules(JSContext* ctx);

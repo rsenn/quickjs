@@ -61472,6 +61472,255 @@ js_debugger_pc_offset(JSContext* ctx, const uint8_t* cur_pc) {
   return (int)((cur_pc ? cur_pc : sf->cur_pc) - b->byte_code_buf) - 1;
 }
 
+/* ---- group 4: disassemble, instruction breakpoints, memory, data watches ---- */
+
+static const char* const js_debugger_opcode_name[OP_COUNT + (OP_TEMP_END - OP_TEMP_START)] = {
+#define FMT(f)
+#define DEF(id, size, n_pop, n_push, f) #id,
+#include "quickjs-opcode.h"
+#undef DEF
+#undef FMT
+};
+
+/* operand text of the instruction at pos (final bytecode: jump targets are
+   absolute offsets). returns the number of chars appended */
+static int
+js_debugger_operands(JSContext* ctx, JSFunctionBytecode* b, int pos, int op, const JSOpCode* oi, char* out, size_t size) {
+  const uint8_t* tab = b->byte_code_buf;
+  char atom[64];
+  int idx, addr, n = 0;
+  const uint8_t* q = tab + pos + 1;
+
+#define PUT(...) (n += snprintf(out + n, n < (int)size ? size - n : 0, __VA_ARGS__))
+#define ATOM(a) JS_AtomGetStr(ctx, atom, sizeof(atom), (a))
+  switch(oi->fmt) {
+    case OP_FMT_none_int: PUT(" %d", op - OP_push_0); break;
+    case OP_FMT_npopx: PUT(" %d", op - OP_call0); break;
+    case OP_FMT_u8: PUT(" %u", get_u8(q)); break;
+    case OP_FMT_i8: PUT(" %d", get_i8(q)); break;
+    case OP_FMT_u16:
+    case OP_FMT_npop: PUT(" %u", get_u16(q)); break;
+    case OP_FMT_npop_u16: PUT(" %u,%u", get_u16(q), get_u16(q + 2)); break;
+    case OP_FMT_i16: PUT(" %d", get_i16(q)); break;
+    case OP_FMT_i32: PUT(" %d", get_i32(q)); break;
+    case OP_FMT_u32: PUT(" %u", get_u32(q)); break;
+    case OP_FMT_label8: PUT(" %d", pos + 1 + get_i8(q)); break;
+    case OP_FMT_label16: PUT(" %d", pos + 1 + get_i16(q)); break;
+    case OP_FMT_label: PUT(" %d", pos + 1 + (int)get_u32(q)); break;
+    case OP_FMT_label_u16: PUT(" %d,%u", pos + 1 + (int)get_u32(q), get_u16(q + 4)); break;
+    case OP_FMT_const8:
+    case OP_FMT_const:
+      idx = oi->fmt == OP_FMT_const8 ? get_u8(q) : (int)get_u32(q);
+      PUT(" %d", idx);
+      if(idx >= 0 && idx < b->cpool_count) {
+        JSValue v = b->cpool[idx];
+        if(JS_IsString(v)) {
+          const char* s = JS_ToCString(ctx, v);
+          if(s) {
+            PUT(": \"%.40s\"", s);
+            JS_FreeCString(ctx, s);
+          }
+        } else if(JS_VALUE_GET_TAG(v) == JS_TAG_INT) {
+          PUT(": %d", JS_VALUE_GET_INT(v));
+        } else if(JS_TAG_IS_FLOAT64(JS_VALUE_GET_TAG(v))) {
+          PUT(": %g", JS_VALUE_GET_FLOAT64(v));
+        }
+      }
+      break;
+    case OP_FMT_atom: PUT(" %s", ATOM(get_u32(q))); break;
+    case OP_FMT_atom_u8: PUT(" %s,%d", ATOM(get_u32(q)), get_u8(q + 4)); break;
+    case OP_FMT_atom_u16: PUT(" %s,%d", ATOM(get_u32(q)), get_u16(q + 4)); break;
+    case OP_FMT_atom_label_u8:
+    case OP_FMT_atom_label_u16:
+      addr = pos + 1 + 4 + (int)get_u32(q + 4);
+      PUT(" %s,%d,%u", ATOM(get_u32(q)), addr, oi->fmt == OP_FMT_atom_label_u8 ? get_u8(q + 8) : get_u16(q + 8));
+      break;
+    case OP_FMT_none_loc:
+      idx = (op - OP_get_loc0) % 4;
+      goto loc;
+    case OP_FMT_loc8:
+      idx = get_u8(q);
+      goto loc;
+    case OP_FMT_loc:
+      idx = get_u16(q);
+    loc:
+      PUT(" %d", idx);
+      if(idx < b->var_count)
+        PUT(": %s", ATOM(b->vardefs[b->arg_count + idx].var_name));
+      break;
+    case OP_FMT_none_arg:
+      idx = (op - OP_get_arg0) % 4;
+      goto arg;
+    case OP_FMT_arg:
+      idx = get_u16(q);
+    arg:
+      PUT(" %d", idx);
+      if(idx < b->arg_count)
+        PUT(": %s", ATOM(b->vardefs[idx].var_name));
+      break;
+    case OP_FMT_none_var_ref:
+      idx = (op - OP_get_var_ref0) % 4;
+      goto var_ref;
+    case OP_FMT_var_ref:
+      idx = get_u16(q);
+    var_ref:
+      PUT(" %d", idx);
+      if(idx < b->closure_var_count)
+        PUT(": %s", ATOM(b->closure_var[idx].var_name));
+      break;
+    default: break;
+  }
+#undef PUT
+#undef ATOM
+  return n;
+}
+
+/* the function of a frame: {name, filename, line, current, instructions:
+   [{offset, line, bytes, instruction}]}. current is the offset of the
+   instruction being executed (frame 0) or of the call in progress (callers) */
+JSValue
+js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc) {
+  JSValue ret = JS_NewObject(ctx), list = JS_NewArray(ctx);
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSFunctionBytecode* b;
+  const uint8_t* pc;
+  int pos, cur, n = 0;
+
+  for(; sf && frame > 0; frame--)
+    sf = sf->prev_frame;
+  JS_SetPropertyStr(ctx, ret, "instructions", list);
+  if(!sf || !(b = js_debugger_value_bytecode(sf->cur_func)))
+    return ret;
+
+  pc = (cur_pc && sf == ctx->rt->current_stack_frame) ? cur_pc : sf->cur_pc;
+  cur = (int)(pc - b->byte_code_buf) - 1;
+  JS_SetPropertyStr(ctx, ret, "name", JS_AtomToString(ctx, b->func_name));
+  if(b->has_debug) {
+    JS_SetPropertyStr(ctx, ret, "filename", JS_AtomToString(ctx, b->debug.filename));
+    JS_SetPropertyStr(ctx, ret, "line", JS_NewInt32(ctx, find_line_num(ctx, b, -1, NULL)));
+  }
+  JS_SetPropertyStr(ctx, ret, "current", JS_NewInt32(ctx, -1));
+
+  for(pos = 0; pos < b->byte_code_len;) {
+    int op = b->byte_code_buf[pos], size, len = 0, i;
+    const JSOpCode* oi;
+    char text[256], bytes[64];
+    JSValue o = JS_NewObject(ctx);
+
+    if(op >= OP_COUNT && op < OP_TEMP_START) {
+      snprintf(text, sizeof(text), "invalid opcode 0x%02x", op);
+      size = 1;
+    } else {
+      oi = &short_opcode_info(op);
+      size = oi->size > 0 ? oi->size : 1;
+      len = snprintf(text, sizeof(text), "%s", js_debugger_opcode_name[op >= OP_TEMP_START ? op + (OP_TEMP_END - OP_TEMP_START) : op]);
+      if(pos + size <= b->byte_code_len)
+        js_debugger_operands(ctx, b, pos, op, oi, text + len, sizeof(text) - len);
+    }
+    if(pos + size > b->byte_code_len)
+      size = b->byte_code_len - pos;
+    bytes[0] = 0;
+    for(i = 0; i < size && i < 10; i++)
+      snprintf(bytes + i * 3, sizeof(bytes) - i * 3, "%s%02x", i ? " " : "", b->byte_code_buf[pos + i]);
+    if(cur >= pos && cur < pos + size)
+      JS_SetPropertyStr(ctx, ret, "current", JS_NewInt32(ctx, pos));
+    JS_SetPropertyStr(ctx, o, "offset", JS_NewInt32(ctx, pos));
+    if(b->has_debug)
+      JS_SetPropertyStr(ctx, o, "line", JS_NewInt32(ctx, find_line_num(ctx, b, pos, NULL)));
+    JS_SetPropertyStr(ctx, o, "bytes", JS_NewString(ctx, bytes));
+    JS_SetPropertyStr(ctx, o, "instruction", JS_NewString(ctx, text));
+    JS_SetPropertyUint32(ctx, list, n++, o);
+    pos += size;
+  }
+  return ret;
+}
+
+/* identity of the running function for instruction breakpoints */
+int
+js_debugger_function_identity(JSContext* ctx, JSAtom* filename, JSAtom* name, int* line) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSFunctionBytecode* b = sf ? js_debugger_value_bytecode(sf->cur_func) : NULL;
+
+  if(!b)
+    return 0;
+  *filename = b->has_debug ? b->debug.filename : JS_ATOM_NULL;
+  *name = b->func_name;
+  *line = b->has_debug ? find_line_num(ctx, b, -1, NULL) : 0;
+  return 1;
+}
+
+/* the bytes behind an ArrayBuffer, SharedArrayBuffer, typed array or
+   DataView. 0 if obj is not one or the buffer is detached */
+int
+js_debugger_memory(JSContext* ctx, JSValueConst obj, uint8_t** pdata, size_t* plen) {
+  JSObject* p;
+  JSArrayBuffer* ab;
+
+  if(!JS_IsObject(obj))
+    return 0;
+  p = JS_VALUE_GET_OBJ(obj);
+  if(p->class_id == JS_CLASS_ARRAY_BUFFER || p->class_id == JS_CLASS_SHARED_ARRAY_BUFFER) {
+    ab = p->u.array_buffer;
+    if(!ab || ab->detached || !ab->data)
+      return 0;
+    if(pdata)
+      *pdata = ab->data;
+    if(plen)
+      *plen = ab->byte_length;
+    return 1;
+  }
+  if(p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_DATAVIEW) {
+    JSTypedArray* ta = p->u.typed_array;
+    if(!ta || !ta->buffer || !(ab = ta->buffer->u.array_buffer) || ab->detached || !ab->data)
+      return 0;
+    if((size_t)ta->offset + ta->length > (size_t)ab->byte_length)
+      return 0;
+    if(pdata)
+      *pdata = ab->data + ta->offset;
+    if(plen)
+      *plen = ta->length;
+    return 1;
+  }
+  return 0;
+}
+
+/* current value of an own data property without running any code.
+   1: *out is the value (new reference), 0: no such property, -1: not
+   watchable (accessor, proxy, typed array element, lazy property) */
+int
+js_debugger_watch_read(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValue* out) {
+  JSObject* p;
+  JSProperty* pr;
+  JSShapeProperty* prs;
+  uint32_t idx;
+
+  *out = JS_UNDEFINED;
+  if(!JS_IsObject(obj))
+    return -1;
+  p = JS_VALUE_GET_OBJ(obj);
+  if(p->class_id == JS_CLASS_PROXY || (p->class_id >= JS_CLASS_UINT8C_ARRAY && p->class_id <= JS_CLASS_DATAVIEW))
+    return -1;
+  if(p->fast_array && JS_AtomIsArrayIndex(ctx, &idx, atom)) {
+    if(idx >= p->u.array.count)
+      return 0;
+    *out = JS_DupValue(ctx, p->u.array.u.values[idx]);
+    return 1;
+  }
+  prs = find_own_property(&pr, p, atom);
+  if(!prs)
+    return 0;
+  switch(prs->flags & JS_PROP_TMASK) {
+    case JS_PROP_NORMAL: *out = JS_DupValue(ctx, pr->u.value); return 1;
+    case JS_PROP_VARREF: *out = JS_DupValue(ctx, *pr->u.var_ref->pvalue); return 1;
+    default: return -1;
+  }
+}
+
+int
+js_debugger_same_value(JSContext* ctx, JSValueConst a, JSValueConst b) {
+  return js_same_value(ctx, a, b);
+}
+
 JSValue
 js_debugger_contexts(JSContext* ctx) {
   JSValue ret = JS_NewArray(ctx);
@@ -61576,6 +61825,7 @@ js_debugger_build_backtrace(JSContext* ctx, const uint8_t* cur_pc) {
       if(b->has_debug) {
         const uint8_t* pc = sf != ctx->rt->current_stack_frame || !cur_pc ? sf->cur_pc : cur_pc;
         line_num1 = find_line_num(ctx, b, pc - b->byte_code_buf - 1, NULL);
+        JS_SetPropertyStr(ctx, current_frame, "pc", JS_NewInt32(ctx, (int)(pc - b->byte_code_buf) - 1));
         JS_SetPropertyStr(ctx,
                           current_frame,
                           "filename",

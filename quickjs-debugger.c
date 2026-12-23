@@ -24,6 +24,20 @@ typedef struct DebuggerSuspendedState {
   const uint8_t* cur_pc;
 } DebuggerSuspendedState;
 
+/* a watched own property (data breakpoint). candidates are created by
+   dataBreakpointInfo and dropped when the program resumes unless a
+   setDataBreakpoints activated them; "last" is the snapshot a change is
+   detected against */
+typedef struct JSDebuggerWatch {
+  uint32_t id;
+  JSValue obj;
+  JSAtom atom;
+  int active;
+  int present;
+  JSValue last;
+  JSValue record;
+} JSDebuggerWatch;
+
 static int
 js_transport_read_fully(JSDebuggerInfo* info, char* buffer, size_t length) {
   int offset = 0;
@@ -174,6 +188,8 @@ js_debugger_get_variable_type(JSContext* ctx, struct DebuggerSuspendedState* sta
     JS_FreeValue(ctx, found);
   }
   JS_SetPropertyStr(ctx, var, "variablesReference", JS_NewInt32(ctx, reference));
+  if(reference && js_debugger_memory(ctx, var_val, NULL, NULL))
+    JS_SetPropertyStr(ctx, var, "memoryReference", JS_NewInt32(ctx, reference));
 }
 
 static void
@@ -258,6 +274,112 @@ js_debugger_request_has_arg(JSContext* ctx, JSValue request, const char* name) {
   JS_FreeValue(ctx, v);
   JS_FreeValue(ctx, args);
   return has;
+}
+
+static int js_debugger_same_string(JSContext* ctx, JSValue a, JSValue b, const char* name);
+
+static const char js_debugger_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static JSValue
+js_debugger_base64_encode(JSContext* ctx, const uint8_t* data, size_t len) {
+  size_t i, n = 0;
+  char* out = js_malloc(ctx, (len + 2) / 3 * 4 + 1);
+  JSValue ret;
+
+  if(!out)
+    return JS_NewString(ctx, "");
+  for(i = 0; i < len; i += 3) {
+    uint32_t v = data[i] << 16 | (i + 1 < len ? data[i + 1] << 8 : 0) | (i + 2 < len ? data[i + 2] : 0);
+    out[n++] = js_debugger_b64[v >> 18 & 63];
+    out[n++] = js_debugger_b64[v >> 12 & 63];
+    out[n++] = i + 1 < len ? js_debugger_b64[v >> 6 & 63] : '=';
+    out[n++] = i + 2 < len ? js_debugger_b64[v & 63] : '=';
+  }
+  out[n] = 0;
+  ret = JS_NewString(ctx, out);
+  js_free(ctx, out);
+  return ret;
+}
+
+/* decodes into a new buffer, *plen = byte count. NULL on bad input */
+static uint8_t*
+js_debugger_base64_decode(JSContext* ctx, const char* in, size_t* plen) {
+  size_t n = strlen(in), i, o = 0;
+  uint8_t* out = js_malloc(ctx, n / 4 * 3 + 3);
+  uint32_t acc = 0;
+  int bits = 0;
+
+  if(!out)
+    return NULL;
+  for(i = 0; i < n; i++) {
+    const char* p;
+    if(in[i] == '=')
+      break;
+    if(!(p = memchr(js_debugger_b64, in[i], 64)) || !in[i]) {
+      js_free(ctx, out);
+      return NULL;
+    }
+    acc = acc << 6 | (uint32_t)(p - js_debugger_b64);
+    if((bits += 6) >= 8) {
+      bits -= 8;
+      out[o++] = (uint8_t)(acc >> bits);
+    }
+  }
+  *plen = o;
+  return out;
+}
+
+/* the object a variablesReference stands for (new reference): the global
+   object for the Global scope, a saved object otherwise. UNDEFINED for the
+   frame scopes (locals live on the value stack, not in an object) */
+static JSValue
+js_debugger_reference_object(JSContext* ctx, struct DebuggerSuspendedState* state, uint32_t reference) {
+  if(reference < (js_debugger_stack_depth(ctx) << 2))
+    return reference % 4 == 0 ? JS_GetGlobalObject(ctx) : JS_UNDEFINED;
+  return JS_GetPropertyUint32(ctx, state->variable_references, reference);
+}
+
+static void
+js_debugger_watch_release(JSRuntime* rt, JSDebuggerWatch* w) {
+  JS_FreeValueRT(rt, w->obj);
+  JS_FreeValueRT(rt, w->last);
+  JS_FreeValueRT(rt, w->record);
+  JS_FreeAtomRT(rt, w->atom);
+}
+
+static void
+js_debugger_watch_snapshot(JSContext* ctx, JSDebuggerWatch* w) {
+  JS_FreeValue(ctx, w->last);
+  w->present = js_debugger_watch_read(ctx, w->obj, w->atom, &w->last) > 0;
+}
+
+/* the program resumes: drop candidates that were not activated, take a new
+   snapshot of the others (a write made by the debugger is not a change) */
+static void
+js_debugger_watch_resume(JSDebuggerInfo* info, JSContext* ctx) {
+  int i, n = 0;
+
+  for(i = 0; i < info->watch_count; i++) {
+    if(!info->watches[i].active) {
+      js_debugger_watch_release(JS_GetRuntime(ctx), &info->watches[i]);
+      continue;
+    }
+    js_debugger_watch_snapshot(ctx, &info->watches[i]);
+    info->watches[n++] = info->watches[i];
+  }
+  info->watch_count = n;
+}
+
+static void
+js_debugger_watches_free(JSRuntime* rt, JSDebuggerInfo* info) {
+  int i;
+
+  for(i = 0; i < info->watch_count; i++)
+    js_debugger_watch_release(rt, &info->watches[i]);
+  if(info->watches)
+    js_free_rt(rt, info->watches);
+  info->watches = NULL;
+  info->watch_count = 0;
 }
 
 static void
@@ -493,6 +615,165 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
     JS_FreeValue(ctx, value);
     JS_FreeValue(ctx, args);
     js_transport_send_response(info, request, body);
+  } else if(strcmp("disassemble", command) == 0) {
+    JSValue args = JS_GetPropertyStr(ctx, request, "args");
+    int frame = js_debugger_get_frame(ctx, args);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, js_debugger_disassemble(ctx, frame, state->cur_pc));
+  } else if(strcmp("readMemory", command) == 0 || strcmp("writeMemory", command) == 0) {
+    int is_read = command[0] == 'r';
+    JSValue args = JS_GetPropertyStr(ctx, request, "args"), body = JS_NewObject(ctx);
+    JSValue obj = js_debugger_reference_object(ctx, state, js_get_property_as_uint32(ctx, args, "memoryReference"));
+    uint8_t* data;
+    size_t size, offset = js_get_property_as_uint32(ctx, args, "offset");
+
+    if(!js_debugger_memory(ctx, obj, &data, &size)) {
+      JS_SetPropertyStr(ctx, body, "error", JS_NewString(ctx, "not a readable buffer (unknown reference, or detached)"));
+    } else if(is_read) {
+      size_t count = js_get_property_as_uint32(ctx, args, "count"), n = offset < size ? size - offset : 0;
+      if(n > count)
+        n = count;
+      JS_SetPropertyStr(ctx, body, "offset", JS_NewUint32(ctx, offset));
+      JS_SetPropertyStr(ctx, body, "size", JS_NewUint32(ctx, size));
+      JS_SetPropertyStr(ctx, body, "data", js_debugger_base64_encode(ctx, data + offset, n));
+      JS_SetPropertyStr(ctx, body, "unreadableBytes", JS_NewUint32(ctx, count - n));
+    } else {
+      JSValue text = JS_GetPropertyStr(ctx, args, "data");
+      const char* b64 = JS_IsString(text) ? JS_ToCString(ctx, text) : NULL;
+      size_t len = 0;
+      uint8_t* bytes = b64 ? js_debugger_base64_decode(ctx, b64, &len) : NULL;
+      if(!bytes)
+        JS_SetPropertyStr(ctx, body, "error", JS_NewString(ctx, "data is not base64"));
+      else if(offset > size || len > size - offset)
+        JS_SetPropertyStr(ctx, body, "error", JS_NewString(ctx, "write is out of bounds"));
+      else {
+        memcpy(data + offset, bytes, len);
+        JS_SetPropertyStr(ctx, body, "bytesWritten", JS_NewUint32(ctx, len));
+      }
+      if(bytes)
+        js_free(ctx, bytes);
+      if(b64)
+        JS_FreeCString(ctx, b64);
+      JS_FreeValue(ctx, text);
+    }
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, body);
+  } else if(strcmp("dataBreakpointInfo", command) == 0) {
+    JSValue args = JS_GetPropertyStr(ctx, request, "args"), body = JS_NewObject(ctx), name_val = JS_UNDEFINED, value = JS_UNDEFINED;
+    JSValue obj = js_debugger_reference_object(ctx, state, js_get_property_as_uint32(ctx, args, "variablesReference"));
+    const char* name = NULL;
+    const char* why = NULL;
+    int i, kind = -1;
+    JSAtom atom = JS_ATOM_NULL;
+
+    name_val = JS_GetPropertyStr(ctx, args, "name");
+    if(!JS_IsObject(obj))
+      why = "only properties of objects and of the global scope can be watched";
+    else if(!JS_IsString(name_val) || !(name = JS_ToCString(ctx, name_val)))
+      why = "name is not a string";
+    else {
+      atom = JS_NewAtom(ctx, name);
+      kind = js_debugger_watch_read(ctx, obj, atom, &value);
+      if(kind < 0)
+        why = "this property cannot be watched (accessor, proxy or typed array element)";
+    }
+    if(why) {
+      JS_SetPropertyStr(ctx, body, "dataId", JS_NULL);
+      JS_SetPropertyStr(ctx, body, "description", JS_NewString(ctx, why));
+    } else {
+      JSDebuggerWatch* w = NULL;
+      char id[24], desc[256];
+      for(i = 0; i < info->watch_count; i++)
+        if(JS_VALUE_GET_PTR(info->watches[i].obj) == JS_VALUE_GET_PTR(obj) && info->watches[i].atom == atom)
+          w = &info->watches[i];
+      if(!w) {
+        JSDebuggerWatch* grown = js_realloc_rt(JS_GetRuntime(ctx), info->watches, sizeof(JSDebuggerWatch) * (info->watch_count + 1));
+        if(grown) {
+          info->watches = grown;
+          w = &grown[info->watch_count++];
+          memset(w, 0, sizeof(*w));
+          w->id = ++info->watch_next_id;
+          w->obj = JS_DupValue(ctx, obj);
+          w->atom = JS_DupAtom(ctx, atom);
+          w->record = JS_UNDEFINED;
+          w->last = JS_DupValue(ctx, value);
+          w->present = kind > 0;
+        }
+      }
+      if(w) {
+        snprintf(id, sizeof(id), "%u", w->id);
+        snprintf(desc, sizeof(desc), "%s", name);
+        JS_SetPropertyStr(ctx, body, "dataId", JS_NewString(ctx, id));
+        JS_SetPropertyStr(ctx, body, "description", JS_NewString(ctx, desc));
+        JS_SetPropertyStr(ctx, body, "canPersist", JS_FALSE);
+        {
+          JSValue types = JS_NewArray(ctx);
+          JS_SetPropertyUint32(ctx, types, 0, JS_NewString(ctx, "write"));
+          JS_SetPropertyStr(ctx, body, "accessTypes", types);
+        }
+      } else {
+        JS_SetPropertyStr(ctx, body, "dataId", JS_NULL);
+        JS_SetPropertyStr(ctx, body, "description", JS_NewString(ctx, "out of memory"));
+      }
+    }
+    if(atom != JS_ATOM_NULL)
+      JS_FreeAtom(ctx, atom);
+    if(name)
+      JS_FreeCString(ctx, name);
+    JS_FreeValue(ctx, value);
+    JS_FreeValue(ctx, name_val);
+    JS_FreeValue(ctx, obj);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, body);
+  } else if(strcmp("setDataBreakpoints", command) == 0) {
+    /* replaces the active set: [{dataId, condition?, hitCondition?}] -> [{verified, message?}] */
+    JSValue args = JS_GetPropertyStr(ctx, request, "args"), list = JS_GetPropertyStr(ctx, args, "breakpoints"), result = JS_NewArray(ctx);
+    uint32_t i, n = js_get_property_as_uint32(ctx, list, "length");
+    int j;
+    char* wanted = info->watch_count ? js_mallocz(ctx, info->watch_count) : NULL;
+
+    for(i = 0; i < n; i++) {
+      JSValue record = JS_GetPropertyUint32(ctx, list, i), id_val = JS_GetPropertyStr(ctx, record, "dataId"), r = JS_NewObject(ctx);
+      const char* id = JS_IsString(id_val) ? JS_ToCString(ctx, id_val) : NULL;
+      uint32_t want = id ? (uint32_t)strtoul(id, NULL, 10) : 0;
+      JSDebuggerWatch* w = NULL;
+
+      for(j = 0; wanted && j < info->watch_count; j++)
+        if(info->watches[j].id == want) {
+          w = &info->watches[j];
+          wanted[j] = 1;
+        }
+      if(w) {
+        /* the same condition keeps the hit count */
+        if(w->active && !JS_IsUndefined(w->record) && js_debugger_same_string(ctx, w->record, record, "hitCondition"))
+          JS_SetPropertyStr(ctx, record, "hits", JS_GetPropertyStr(ctx, w->record, "hits"));
+        JS_FreeValue(ctx, w->record);
+        w->record = JS_DupValue(ctx, record);
+        if(!w->active)
+          js_debugger_watch_snapshot(ctx, w);
+        w->active = 1;
+      }
+      JS_SetPropertyStr(ctx, r, "verified", JS_NewBool(ctx, w != NULL));
+      if(!w)
+        JS_SetPropertyStr(ctx, r, "message", JS_NewString(ctx, "unknown dataId (ids are valid until the program resumes, unless activated)"));
+      JS_SetPropertyUint32(ctx, result, i, r);
+      if(id)
+        JS_FreeCString(ctx, id);
+      JS_FreeValue(ctx, id_val);
+      JS_FreeValue(ctx, record);
+    }
+    for(j = 0; wanted && j < info->watch_count; j++)
+      if(!wanted[j])
+        info->watches[j].active = 0;
+    if(wanted)
+      js_free(ctx, wanted);
+    else
+      for(j = 0; j < info->watch_count; j++)
+        info->watches[j].active = 0;
+    JS_FreeValue(ctx, list);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, result);
   } else if(strcmp("modules", command) == 0) {
     js_transport_send_response(info, request, js_debugger_modules(ctx));
   } else if(strcmp("loadedSources", command) == 0) {
@@ -684,6 +965,8 @@ static int
 js_debugger_same_key(JSContext* ctx, JSValue a, JSValue b, const char* key) {
   if(!strcmp(key, "line"))
     return js_get_property_as_uint32(ctx, a, "line") == js_get_property_as_uint32(ctx, b, "line");
+  if(!strcmp(key, "offset"))
+    return js_get_property_as_uint32(ctx, a, "offset") == js_get_property_as_uint32(ctx, b, "offset") && js_debugger_same_string(ctx, a, b, "function") && js_debugger_same_string(ctx, a, b, "filename");
   return js_debugger_same_string(ctx, a, b, key);
 }
 
@@ -828,6 +1111,18 @@ js_process_debugger_messages(JSDebuggerInfo* info, const uint8_t* cur_pc) {
           } else {
             JS_FreeValue(ctx, list);
           }
+        } else if(strcmp("instructionBreakpoints", type) == 0) {
+          JSValue list = JS_GetPropertyStr(ctx, message, "breakpoints");
+          if(JS_IsObject(list)) {
+            if(info->has_instruction_breakpoints) {
+              js_debugger_carry_hits(ctx, info->instruction_breakpoints, list, "offset");
+              JS_FreeValue(ctx, info->instruction_breakpoints);
+            }
+            info->instruction_breakpoints = list;
+            info->has_instruction_breakpoints = 1;
+          } else {
+            JS_FreeValue(ctx, list);
+          }
         } else if(strcmp("stopOnException", type) == 0) {
           JSValue stop = JS_GetPropertyStr(ctx, message, "stopOnException");
           info->exception_breakpoint = JS_ToBool(ctx, stop);
@@ -847,6 +1142,7 @@ js_process_debugger_messages(JSDebuggerInfo* info, const uint8_t* cur_pc) {
   ret = 1;
 
 done:
+  js_debugger_watch_resume(info, ctx);
   JS_FreeValue(ctx, state.variable_references);
   JS_FreeValue(ctx, state.variable_pointers);
   return ret;
@@ -1172,10 +1468,85 @@ js_debugger_function_breakpoint_wanted(JSDebuggerInfo* info, JSContext* ctx, JSA
   return stop;
 }
 
+/* an instruction breakpoint is {filename, function, line (of the function), offset}
+   plus condition/hitCondition: it stops before the instruction at offset
+   of that function runs */
+static int
+js_debugger_instruction_breakpoint_wanted(JSDebuggerInfo* info, JSContext* ctx, const uint8_t* cur_pc) {
+  int offset = js_debugger_pc_offset(ctx, cur_pc), line, stop = 0;
+  JSAtom filename, name;
+  uint32_t i, length;
+
+  if(offset < 0 || !js_debugger_function_identity(ctx, &filename, &name, &line))
+    return 0;
+  length = js_get_property_as_uint32(ctx, info->instruction_breakpoints, "length");
+  for(i = 0; i < length; i++) {
+    JSValue record = JS_GetPropertyUint32(ctx, info->instruction_breakpoints, i), want;
+    int match = (int)js_get_property_as_uint32(ctx, record, "offset") == offset;
+    static const char* const keys[2] = {"filename", "function"};
+    int k;
+
+    for(k = 0; match && k < 2; k++) {
+      JSAtom atom = k ? name : filename;
+      const char *have, *wanted;
+      want = JS_GetPropertyStr(ctx, record, keys[k]);
+      if(JS_IsString(want) && (wanted = JS_ToCString(ctx, want))) {
+        have = atom == JS_ATOM_NULL ? NULL : JS_AtomToCString(ctx, atom);
+        match = have && !strcmp(have, wanted);
+        if(have)
+          JS_FreeCString(ctx, have);
+        JS_FreeCString(ctx, wanted);
+      }
+      JS_FreeValue(ctx, want);
+    }
+    if(match) {
+      want = JS_GetPropertyStr(ctx, record, "line");
+      if(!JS_IsUndefined(want))
+        match = (int)js_get_property_as_uint32(ctx, record, "line") == line;
+      JS_FreeValue(ctx, want);
+    }
+    if(match && js_debugger_record_stops(ctx, record))
+      stop = 1;
+    JS_FreeValue(ctx, record);
+  }
+  return stop;
+}
+
+/* did a watched property change since the last check (or since the
+   program was resumed)? the snapshot is updated, so a change reports once */
+static int
+js_debugger_watch_hit(JSDebuggerInfo* info, JSContext* ctx) {
+  int i, hit = 0;
+
+  for(i = 0; i < info->watch_count; i++) {
+    JSDebuggerWatch* w = &info->watches[i];
+    JSValue now;
+    int kind, changed;
+
+    if(!w->active)
+      continue;
+    kind = js_debugger_watch_read(ctx, w->obj, w->atom, &now);
+    if(kind < 0)
+      continue;
+    changed = (kind > 0) != w->present || (kind > 0 && !js_debugger_same_value(ctx, now, w->last));
+    if(changed) {
+      JS_FreeValue(ctx, w->last);
+      w->last = now;
+      w->present = kind > 0;
+      if(js_debugger_record_stops(ctx, w->record))
+        hit = 1;
+    } else {
+      JS_FreeValue(ctx, now);
+    }
+  }
+  return hit;
+}
+
 // in thread check request/response of pending commands.
 // todo: background thread that reads the socket.
 void
 js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+  const char* early_reason = NULL;
   JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
   if(info->is_debugging)
     return;
@@ -1208,6 +1579,19 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
 
   struct JSDebuggerLocation location;
   int depth;
+
+  // instruction and data breakpoints come first: a stepping or continue
+  // request ignores the rest of its own statement, but these are finer
+  if(info->watch_count && js_debugger_watch_hit(info, ctx))
+    early_reason = "data breakpoint";
+  else if(info->has_instruction_breakpoints && cur_pc && js_debugger_instruction_breakpoint_wanted(info, ctx, cur_pc))
+    early_reason = "instruction breakpoint";
+  if(early_reason) {
+    info->stepping = 0;
+    info->is_paused = 1;
+    js_send_stopped_event(info, early_reason);
+    goto process;
+  }
 
   // stepIn with a target: at the chosen call op of the frame, start stepping in
   if(info->step_target_frame && info->step_target_frame == js_debugger_current_frame(ctx) && info->step_target_offset == js_debugger_pc_offset(ctx, cur_pc)) {
@@ -1340,6 +1724,7 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
     }
   }
 
+process:
   if(js_process_debugger_messages(info, cur_pc))
     goto done;
 
@@ -1366,6 +1751,11 @@ js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info) {
     info->has_last_exception = 0;
   }
   info->exception_pending = 0;
+  js_debugger_watches_free(rt, info);
+  if(info->has_instruction_breakpoints) {
+    JS_FreeValueRT(rt, info->instruction_breakpoints);
+    info->has_instruction_breakpoints = 0;
+  }
   if(!info->transport_close)
     return;
 
