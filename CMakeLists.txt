@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.5)
+cmake_minimum_required(VERSION 3.18)
 
 project(quickjs C)
 
@@ -874,7 +874,7 @@ add_custom_command(
   COMMAND "${QJSC}" -c -o ./repl.c -m ${CMAKE_CURRENT_SOURCE_DIR}/repl.js
   DEPENDS ${QJSC_DEPS}
   WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-  COMMENT "Generate from repl.js using qjs compiler" SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/repl.js)
+  COMMENT "Generate from repl.js using qjs compiler")
 
 if(EXISTS qjscalc.js)
   add_custom_command(
@@ -882,7 +882,7 @@ if(EXISTS qjscalc.js)
     COMMAND "${QJSC}" -fbignum -c -o ./qjscalc.c -m ${CMAKE_CURRENT_SOURCE_DIR}/qjscalc.js
     DEPENDS ${QJSC_DEPS}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
-    COMMENT "Generate from qjscalc.js using qjs compiler" SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/qjscalc.js)
+    COMMENT "Generate from qjscalc.js using qjs compiler")
 endif(EXISTS qjscalc.js)
 
 add_custom_target(
