@@ -1,0 +1,142 @@
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 2937e27..8ca69dd 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -382,6 +382,20 @@ js_debugger_watches_free(JSRuntime* rt, JSDebuggerInfo* info) {
+   info->watch_count = 0;
+ }
+ 
++/* args.granularity == "instruction" (next and stepIn) */
++static int
++js_debugger_granularity_instruction(JSContext* ctx, JSValue request) {
++  JSValue args = JS_GetPropertyStr(ctx, request, "args"), g = JS_GetPropertyStr(ctx, args, "granularity");
++  const char* str = JS_IsString(g) ? JS_ToCString(ctx, g) : NULL;
++  int ret = str && !strcmp(str, "instruction");
++
++  if(str)
++    JS_FreeCString(ctx, str);
++  JS_FreeValue(ctx, g);
++  JS_FreeValue(ctx, args);
++  return ret;
++}
++
+ static void
+ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, JSValue request) {
+   JSContext* ctx = info->ctx;
+@@ -405,6 +419,8 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
+     info->step_frame = js_debugger_current_frame(ctx);
+     info->step_wait = 0;
+     info->awaiting_frame = NULL;
++    if(js_debugger_granularity_instruction(ctx, request))
++      info->stepping = JS_DEBUGGER_STEP_INSN;
+     js_transport_send_response(info, request, JS_UNDEFINED);
+     info->is_paused = 0;
+   } else if(strcmp("stepIn", command) == 0 && js_debugger_request_has_arg(ctx, request, "targetId")) {
+@@ -454,6 +470,8 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
+     info->step_frame = js_debugger_current_frame(ctx);
+     info->step_wait = 0;
+     info->awaiting_frame = NULL;
++    if(js_debugger_granularity_instruction(ctx, request))
++      info->stepping = JS_DEBUGGER_STEP_INSN_IN;
+     js_transport_send_response(info, request, JS_UNDEFINED);
+     info->is_paused = 0;
+   } else if(strcmp("stepOut", command) == 0) {
+@@ -1580,11 +1598,19 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+   struct JSDebuggerLocation location;
+   int depth;
+ 
++  // the same opcode is checked once per grouped case label: only the first counts
++  void* insn_frame = js_debugger_current_frame(ctx);
++  const uint8_t* insn_pc = cur_pc;
++  int insn_repeat = cur_pc && insn_frame == info->insn_frame && insn_pc == info->insn_pc;
++  // the function entry check (no pc) is not an opcode: the first opcode is checked right after
++  info->insn_frame = cur_pc ? insn_frame : NULL;
++  info->insn_pc = insn_pc;
++
+   // instruction and data breakpoints come first: a stepping or continue
+   // request ignores the rest of its own statement, but these are finer
+   if(info->watch_count && js_debugger_watch_hit(info, ctx))
+     early_reason = "data breakpoint";
+-  else if(info->has_instruction_breakpoints && cur_pc && js_debugger_instruction_breakpoint_wanted(info, ctx, cur_pc))
++  else if(info->has_instruction_breakpoints && cur_pc && !insn_repeat && js_debugger_instruction_breakpoint_wanted(info, ctx, cur_pc))
+     early_reason = "instruction breakpoint";
+   if(early_reason) {
+     info->stepping = 0;
+@@ -1608,7 +1634,20 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+   // as those need to preempt breakpoint behavior to skip their last
+   // position, which may be a breakpoint.
+   int step_suspended = 0;
+-  if(info->stepping) {
++  // by instruction: stop at the next opcode check (next: not deeper than the
++  // frame it started in, so calls are stepped over); breakpoints still apply
++  int insn_mode = info->stepping == JS_DEBUGGER_STEP_INSN || info->stepping == JS_DEBUGGER_STEP_INSN_IN;
++  if(insn_mode) {
++    if(!cur_pc || insn_repeat)
++      goto done; // the function entry check (the first opcode is checked right after), or the same opcode again
++    if(info->stepping == JS_DEBUGGER_STEP_INSN_IN || (int)js_debugger_stack_depth(ctx) <= info->step_depth) {
++      js_send_stopped_event(info, info->stepping == JS_DEBUGGER_STEP_INSN_IN ? "stepIn" : "step");
++      info->stepping = 0;
++      info->is_paused = 1;
++      goto process;
++    }
++  }
++  if(info->stepping && !insn_mode) {
+     void* frame = js_debugger_current_frame(ctx);
+     location = js_debugger_current_location(ctx, cur_pc);
+     depth = js_debugger_stack_depth(ctx);
+@@ -1653,10 +1692,15 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+   }
+   if(at_breakpoint) {
+     // reaching a breakpoint resets any existing stepping.
++    // a stop at the entry check: the opcode check that follows is the same position
++    if(!cur_pc) {
++      info->insn_frame = check_frame;
++      info->insn_pc = check_pc;
++    }
+     info->stepping = 0;
+     info->is_paused = 1;
+     js_send_stopped_event(info, stop_reason);
+-  } else if(info->stepping && !step_suspended) {
++  } else if(info->stepping && !insn_mode && !step_suspended) {
+     if(info->stepping == JS_DEBUGGER_STEP_CONTINUE) {
+       // continue needs to proceed over the existing statement (which may be multiple ops)
+       // once any change in location is detecting, turn off stepping.
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index ab37760..67ab5c9 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -27,6 +27,9 @@ typedef struct JSDebuggerLocation {
+ #define JS_DEBUGGER_STEP_IN 2
+ #define JS_DEBUGGER_STEP_OUT 3
+ #define JS_DEBUGGER_STEP_CONTINUE 4
++/* by instruction: over calls (next) and into them (stepIn), granularity "instruction" */
++#define JS_DEBUGGER_STEP_INSN 5
++#define JS_DEBUGGER_STEP_INSN_IN 6
+ 
+ typedef struct JSDebuggerInfo {
+   // JSContext that is used to for the JSON transport and debugger state.
+@@ -79,6 +82,9 @@ typedef struct JSDebuggerInfo {
+   // stepIn with a target: run until the call op at step_target_offset of step_target_frame, then step in
+   void* step_target_frame;
+   int step_target_offset;
++  /* the opcode the previous check was for: grouped case labels (push_0..push_7, get_loc0..3, ...) run the check once per label */
++  void* insn_frame;
++  const uint8_t* insn_pc;
+   /* instruction breakpoints: array of {filename, function, line, offset, condition, hitCondition, hits} */
+   int has_instruction_breakpoints;
+   JSValue instruction_breakpoints;
+diff --git a/quickjs.c b/quickjs.c
+index 37825b2..49d0438 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -61620,8 +61620,8 @@ js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc) {
+     if(pos + size > b->byte_code_len)
+       size = b->byte_code_len - pos;
+     bytes[0] = 0;
+-    for(i = 0; i < size && i < 10; i++)
+-      snprintf(bytes + i * 3, sizeof(bytes) - i * 3, "%s%02x", i ? " " : "", b->byte_code_buf[pos + i]);
++    for(i = 0, len = 0; i < size && i < 10; i++)
++      len += snprintf(bytes + len, sizeof(bytes) - len, "%s%02x", i ? " " : "", b->byte_code_buf[pos + i]);
+     if(cur >= pos && cur < pos + size)
+       JS_SetPropertyStr(ctx, ret, "current", JS_NewInt32(ctx, pos));
+     JS_SetPropertyStr(ctx, o, "offset", JS_NewInt32(ctx, pos));

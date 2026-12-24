@@ -330,6 +330,14 @@ Step over: run to the next line in the same frame or a shallower one.
 Step into: stop at the next line of any frame. With @code{args.targetId}
 (from @code{stepInTargets}) the engine first runs to that call and then
 steps into it.
+@item next, stepIn with @code{args.granularity} @code{"instruction"}
+Step by one bytecode instruction instead of a line (see @code{disassemble}
+and @code{pc} of @code{stackTrace}). @code{next} stops before the next
+instruction of the same frame or a shallower one (calls are stepped over, but
+breakpoints inside them still stop); @code{stepIn} stops before the very next
+instruction in any frame, so it enters a call at its first instruction. Stop
+reason @code{step} and @code{stepIn}. @code{stepOut} has no instruction
+variant. Combined with @code{targetId}, the target wins.
 @item stepOut
 Run until the current function returns, stop in the caller.
 @item pause
@@ -486,8 +494,6 @@ The interpreter keeps the pc in a local variable and the stack depth at a
 jump target is not known at run time (it would corrupt the stack).
 @item @code{restartFrame}
 Needs unwinding the C stack of nested calls.
-@item stepping by instruction (@code{granularity} @code{instruction})
-Not implemented; @code{next} and @code{stepIn} step by line.
 @item watching frame locals
 Data breakpoints need an object to look at.
 @item @code{module} and @code{loadedSource} events

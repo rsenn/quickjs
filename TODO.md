@@ -31,8 +31,8 @@ debugger.
 
 ### Open: not started
 
-- [ ] Stepping by instruction (`granularity: instruction` for next/stepIn): new step mode that stops at
-  the next opcode check.
+- [ ] Adapter: `granularity: "instruction"` on `next`/`stepIn` (engine done, patch 016): advertise
+  `supportsSteppingGranularity`, pass `args.granularity` through, test in `dap-features.js`, README line.
 - [ ] Data breakpoints on frame locals (needs a different snapshot source than an object property).
 - [ ] Unverified (adapter side of group 4 is done, uncommitted in qjs-debugger): real VS Code (hex editor,
   disassembly view); data breakpoints with condition/hitCondition and instruction breakpoints with

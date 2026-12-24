@@ -27,6 +27,9 @@ typedef struct JSDebuggerLocation {
 #define JS_DEBUGGER_STEP_IN 2
 #define JS_DEBUGGER_STEP_OUT 3
 #define JS_DEBUGGER_STEP_CONTINUE 4
+/* by instruction: over calls (next) and into them (stepIn), granularity "instruction" */
+#define JS_DEBUGGER_STEP_INSN 5
+#define JS_DEBUGGER_STEP_INSN_IN 6
 
 typedef struct JSDebuggerInfo {
   // JSContext that is used to for the JSON transport and debugger state.
@@ -79,6 +82,9 @@ typedef struct JSDebuggerInfo {
   // stepIn with a target: run until the call op at step_target_offset of step_target_frame, then step in
   void* step_target_frame;
   int step_target_offset;
+  /* the opcode the previous check was for: grouped case labels (push_0..push_7, get_loc0..3, ...) run the check once per label */
+  void* insn_frame;
+  const uint8_t* insn_pc;
   /* instruction breakpoints: array of {filename, function, line, offset, condition, hitCondition, hits} */
   int has_instruction_breakpoints;
   JSValue instruction_breakpoints;

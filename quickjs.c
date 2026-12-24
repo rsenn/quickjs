@@ -61620,8 +61620,8 @@ js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc) {
     if(pos + size > b->byte_code_len)
       size = b->byte_code_len - pos;
     bytes[0] = 0;
-    for(i = 0; i < size && i < 10; i++)
-      snprintf(bytes + i * 3, sizeof(bytes) - i * 3, "%s%02x", i ? " " : "", b->byte_code_buf[pos + i]);
+    for(i = 0, len = 0; i < size && i < 10; i++)
+      len += snprintf(bytes + len, sizeof(bytes) - len, "%s%02x", i ? " " : "", b->byte_code_buf[pos + i]);
     if(cur >= pos && cur < pos + size)
       JS_SetPropertyStr(ctx, ret, "current", JS_NewInt32(ctx, pos));
     JS_SetPropertyStr(ctx, o, "offset", JS_NewInt32(ctx, pos));
