@@ -1159,26 +1159,74 @@ file(
 
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/quickjs.pc" DESTINATION "${QUICKJS_PREFIX}/lib/pkgconfig")
 
-# documentation: `make doc` builds doc/debugger.html (needs makeinfo); BUILD_DOC=ON adds it to ALL
-option(BUILD_DOC "Build the HTML documentation with the default target" OFF)
+# documentation: `make doc` builds doc/debugger.html (needs makeinfo) and, when texi2pdf is found and
+# a test run of it works, doc/<name>.pdf for every doc/*.texi, all in the build directory.
+# BUILD_DOC=ON adds the target to ALL. The PDFs are installed to share/doc/quickjs
+option(BUILD_DOC "Build the documentation with the default target" OFF)
 find_program(MAKEINFO makeinfo)
-if(MAKEINFO)
+find_program(TEXI2PDF texi2pdf)
+
+if(TEXI2PDF AND NOT DEFINED TEXI2PDF_WORKS)
+  # texi2pdf needs TeX; a missing or broken installation only shows when it runs
+  set(TEXI2PDF_CHECK_DIR "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/texi2pdf-check")
+  file(MAKE_DIRECTORY "${TEXI2PDF_CHECK_DIR}")
+  file(WRITE "${TEXI2PDF_CHECK_DIR}/check.texi" "\\input texinfo\n@setfilename check.info\n@settitle check\n@node Top\n@top check\n\nhello\n@bye\n")
+  execute_process(
+    COMMAND "${TEXI2PDF}" --clean -q -o check.pdf check.texi
+    WORKING_DIRECTORY "${TEXI2PDF_CHECK_DIR}"
+    RESULT_VARIABLE TEXI2PDF_RESULT
+    OUTPUT_QUIET ERROR_QUIET)
+  if(TEXI2PDF_RESULT EQUAL 0 AND EXISTS "${TEXI2PDF_CHECK_DIR}/check.pdf")
+    set(TEXI2PDF_WORKS TRUE CACHE INTERNAL "texi2pdf produced a PDF from a test document")
+  else()
+    set(TEXI2PDF_WORKS FALSE CACHE INTERNAL "texi2pdf produced a PDF from a test document")
+    message(STATUS "texi2pdf found but does not work (${TEXI2PDF_RESULT}): no PDF documentation")
+  endif()
+endif()
+
+if(MAKEINFO OR TEXI2PDF_WORKS)
   set(DOC_DIR "${CMAKE_CURRENT_BINARY_DIR}/doc")
+  set(DOC_OUTPUTS)
+  set(DOC_PDFS)
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" DOC_VERSION)
   string(STRIP "${DOC_VERSION}" DOC_VERSION)
   file(MAKE_DIRECTORY "${DOC_DIR}")
   file(WRITE "${DOC_DIR}/version.texi" "@set VERSION ${DOC_VERSION}\n")
-  add_custom_command(
-    OUTPUT "${DOC_DIR}/debugger.html"
-    COMMAND "${MAKEINFO}" --html --no-headers --no-split --number-sections -I "${DOC_DIR}" -o "${DOC_DIR}/debugger.html"
-            "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi" "${DOC_DIR}/version.texi"
-    COMMENT "Generating doc/debugger.html")
+
+  if(MAKEINFO)
+    add_custom_command(
+      OUTPUT "${DOC_DIR}/debugger.html"
+      COMMAND "${MAKEINFO}" --html --no-headers --no-split --number-sections -I "${DOC_DIR}" -o "${DOC_DIR}/debugger.html"
+              "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/doc/debugger.texi" "${DOC_DIR}/version.texi"
+      COMMENT "Generating doc/debugger.html")
+    list(APPEND DOC_OUTPUTS "${DOC_DIR}/debugger.html")
+  endif()
+
+  if(TEXI2PDF_WORKS)
+    file(GLOB DOC_TEXI "${CMAKE_CURRENT_SOURCE_DIR}/doc/*.texi")
+    foreach(TEXI ${DOC_TEXI})
+      get_filename_component(TEXI_NAME "${TEXI}" NAME_WE)
+      if(NOT TEXI_NAME STREQUAL "version")
+        add_custom_command(
+          OUTPUT "${DOC_DIR}/${TEXI_NAME}.pdf"
+          COMMAND "${TEXI2PDF}" --clean -q -I "${DOC_DIR}" -o "${DOC_DIR}/${TEXI_NAME}.pdf" "${TEXI}"
+          WORKING_DIRECTORY "${DOC_DIR}"
+          DEPENDS "${TEXI}" "${DOC_DIR}/version.texi"
+          COMMENT "Generating doc/${TEXI_NAME}.pdf")
+        list(APPEND DOC_OUTPUTS "${DOC_DIR}/${TEXI_NAME}.pdf")
+        list(APPEND DOC_PDFS "${DOC_DIR}/${TEXI_NAME}.pdf")
+      endif()
+    endforeach()
+    # installed when they were built (make doc, or BUILD_DOC=ON); a missing one is skipped
+    install(FILES ${DOC_PDFS} DESTINATION share/doc/quickjs OPTIONAL)
+  endif()
+
   if(BUILD_DOC)
-    add_custom_target(doc ALL DEPENDS "${DOC_DIR}/debugger.html")
+    add_custom_target(doc ALL DEPENDS ${DOC_OUTPUTS})
   else()
-    add_custom_target(doc DEPENDS "${DOC_DIR}/debugger.html")
+    add_custom_target(doc DEPENDS ${DOC_OUTPUTS})
   endif()
 else()
-  message(STATUS "makeinfo not found: target 'doc' not available")
+  message(STATUS "makeinfo not found and no working texi2pdf: target 'doc' not available")
 endif()
