@@ -17825,6 +17825,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     JSVarRef **var_refs;
     size_t alloca_size;
 
+#ifdef QUICKJS_DEBUGGER
+/* forceReturn: the debugger asked, at the check just made, to leave this frame */
+#define FORCED_RETURN_CHECK \
+    if (unlikely(rt->debugger_info.return_frame == sf)) \
+        goto forced_return;
+#endif
 #if !DIRECT_DISPATCH
 #define SWITCH(pc)      switch (opcode = *pc++)
 #ifdef QUICKJS_DEBUGGER
@@ -17832,6 +17838,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     case op: \
         if (caller_ctx->rt->debugger_info.transport_close) \
             js_debugger_check(ctx, pc); \
+        FORCED_RETURN_CHECK \
         stub_##op
 #else
 #define CASE(op)        case op
@@ -17872,6 +17879,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef QUICKJS_DEBUGGER
 #define CASE(op) \
     case_debugger_##op: js_debugger_check(ctx, pc); \
+        FORCED_RETURN_CHECK \
     case_##op
 #else
 #define CASE(op)        case_##op
@@ -17982,6 +17990,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef QUICKJS_DEBUGGER
         sf->cur_pc = pc + 1;
         js_debugger_check(ctx, NULL);
+        FORCED_RETURN_CHECK
 #endif
 
         SWITCH(pc) {
@@ -20662,6 +20671,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
     ret_val = JS_EXCEPTION;
+#ifdef QUICKJS_DEBUGGER
+    if (0) {
+    forced_return:
+        ret_val = rt->debugger_info.return_value;
+        rt->debugger_info.return_value = JS_UNDEFINED;
+        rt->debugger_info.return_frame = NULL;
+        goto done;
+    }
+#endif
     /* the local variables are freed by the caller in the generator
        case. Hence the label 'done' should never be reached in a
        generator function. */
@@ -61782,6 +61800,23 @@ js_debugger_current_pc(JSContext* ctx) {
 void*
 js_debugger_current_frame(JSContext* ctx) {
   return ctx->rt->current_stack_frame;
+}
+
+/* an ordinary function with a caller: generators, async functions and derived
+   constructors expect more of a return than a value */
+int
+js_debugger_can_return(JSContext* ctx) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  JSFunctionBytecode* b;
+  JSObject* p;
+
+  if(!sf || !sf->prev_frame || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+    return 0;
+  p = JS_VALUE_GET_OBJ(sf->cur_func);
+  if(!js_class_has_bytecode(p->class_id))
+    return 0;
+  b = p->u.func.function_bytecode;
+  return b->func_kind == JS_FUNC_NORMAL && !b->is_derived_class_constructor;
 }
 
 uint32_t

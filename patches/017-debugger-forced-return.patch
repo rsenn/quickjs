@@ -1,0 +1,268 @@
+diff --git a/doc/debugger.texi b/doc/debugger.texi
+index 130fccf..57af31f 100644
+--- a/doc/debugger.texi
++++ b/doc/debugger.texi
+@@ -306,7 +306,10 @@ back between two checks is not seen; only data properties of ordinary objects
+ and arrays can be watched, not accessors, proxies, typed array elements or
+ lazily initialized built-in properties; local variables of a frame cannot be
+ watched (they are not object properties). A watch keeps its object alive until
+-it is replaced. Stop reason @code{data breakpoint}.
++it is replaced. Stop reason @code{data breakpoint}; the @code{StoppedEvent}
++then has @code{hits:[@{dataId,old,new@}]}, the values as text
++(@code{"undefined"} also for a property that did not or does not exist; an
++array is given as @code{Array (N)}).
+ 
+ @chapter Requests
+ @anchor{Requests}
+@@ -343,6 +346,14 @@ Run until the current function returns, stop in the caller.
+ @item pause
+ Not a resume: answers at once and sends a @code{StoppedEvent} with reason
+ @code{pause}. Used while the engine is stopped at a check point to re-stop.
++@item forceReturn
++Args @code{@{expression?@}}. Leaves the innermost frame with the value of
++@code{expression}, evaluated in that frame (@code{undefined} without one), then
++stops in the caller with reason @code{stepOut}. The rest of the function does
++not run, @code{finally} blocks and iterators being closed included. Unlike the
++others this answers with a body: empty on success, else @code{error}, and the
++program stays stopped. Refused for generator and async functions, derived class
++constructors, the outermost frame, and exception stops.
+ @end table
+ 
+ @section Stack and variables
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 8ca69dd..977bea6 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -245,6 +245,10 @@ js_send_stopped_event(JSDebuggerInfo* info, const char* reason) {
+   JS_SetPropertyStr(ctx, event, "reason", JS_NewString(ctx, reason));
+   int64_t id = (int64_t)info->ctx;
+   JS_SetPropertyStr(ctx, event, "thread", JS_NewInt64(ctx, id));
++  if(info->has_watch_hits) {
++    JS_SetPropertyStr(ctx, event, "hits", info->watch_hits);
++    info->has_watch_hits = 0;
++  }
+   js_transport_send_event(info, event);
+ }
+ 
+@@ -380,6 +384,12 @@ js_debugger_watches_free(JSRuntime* rt, JSDebuggerInfo* info) {
+     js_free_rt(rt, info->watches);
+   info->watches = NULL;
+   info->watch_count = 0;
++  if(info->has_watch_hits)
++    JS_FreeValueRT(rt, info->watch_hits);
++  if(info->return_frame)
++    JS_FreeValueRT(rt, info->return_value);
++  info->has_watch_hits = 0;
++  info->return_frame = NULL;
+ }
+ 
+ /* args.granularity == "instruction" (next and stepIn) */
+@@ -474,6 +484,37 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
+       info->stepping = JS_DEBUGGER_STEP_INSN_IN;
+     js_transport_send_response(info, request, JS_UNDEFINED);
+     info->is_paused = 0;
++  } else if(strcmp("forceReturn", command) == 0) {
++    /* return args.expression (or undefined) from the innermost frame, then stop in the caller */
++    JSValue args = JS_GetPropertyStr(ctx, request, "args"), expression = JS_GetPropertyStr(ctx, args, "expression");
++    JSValue body = JS_NewObject(ctx), value = JS_UNDEFINED;
++    const char* why = NULL;
++
++    if(!info->can_return || !js_debugger_can_return(ctx))
++      why = "cannot return from this frame here";
++    else if(JS_IsString(expression)) {
++      value = js_debugger_evaluate(ctx, 0, expression);
++      if(JS_IsException(value)) {
++        JSValue exception = JS_GetException(ctx);
++        js_debugger_get_value(ctx, exception, body, "error");
++        JS_FreeValue(ctx, exception);
++        value = JS_UNDEFINED;
++        why = "";
++      }
++    }
++    if(!why) {
++      info->return_frame = js_debugger_current_frame(ctx);
++      info->return_value = value;
++      info->stepping = JS_DEBUGGER_STEP_OUT;
++      info->step_over = js_debugger_current_location(ctx, state->cur_pc);
++      info->step_depth = js_debugger_stack_depth(ctx);
++      info->is_paused = 0;
++    } else if(*why) {
++      JS_SetPropertyStr(ctx, body, "error", JS_NewString(ctx, why));
++    }
++    JS_FreeValue(ctx, expression);
++    JS_FreeValue(ctx, args);
++    js_transport_send_response(info, request, body);
+   } else if(strcmp("stepOut", command) == 0) {
+     info->stepping = JS_DEBUGGER_STEP_OUT;
+     info->step_over = js_debugger_current_location(ctx, state->cur_pc);
+@@ -1530,6 +1571,27 @@ js_debugger_instruction_breakpoint_wanted(JSDebuggerInfo* info, JSContext* ctx,
+   return stop;
+ }
+ 
++/* add {dataId, old, new} to the hits the stop event will carry */
++static void
++js_debugger_watch_report(JSDebuggerInfo* info, JSContext* ctx, JSDebuggerWatch* w, JSValueConst old, JSValueConst now) {
++  JSValue hit = JS_NewObject(ctx), length;
++  uint32_t n = 0;
++  char id[24];
++
++  if(!info->has_watch_hits) {
++    info->watch_hits = JS_NewArray(ctx);
++    info->has_watch_hits = 1;
++  }
++  snprintf(id, sizeof(id), "%u", w->id);
++  JS_SetPropertyStr(ctx, hit, "dataId", JS_NewString(ctx, id));
++  js_debugger_get_value(ctx, old, hit, "old");
++  js_debugger_get_value(ctx, now, hit, "new");
++  length = JS_GetPropertyStr(ctx, info->watch_hits, "length");
++  JS_ToUint32(ctx, &n, length);
++  JS_FreeValue(ctx, length);
++  JS_SetPropertyUint32(ctx, info->watch_hits, n, hit);
++}
++
+ /* did a watched property change since the last check (or since the
+    program was resumed)? the snapshot is updated, so a change reports once */
+ static int
+@@ -1548,11 +1610,16 @@ js_debugger_watch_hit(JSDebuggerInfo* info, JSContext* ctx) {
+       continue;
+     changed = (kind > 0) != w->present || (kind > 0 && !js_debugger_same_value(ctx, now, w->last));
+     if(changed) {
+-      JS_FreeValue(ctx, w->last);
++      JSValue old = w->last;
++      int was_present = w->present;
++
+       w->last = now;
+       w->present = kind > 0;
+-      if(js_debugger_record_stops(ctx, w->record))
++      if(js_debugger_record_stops(ctx, w->record)) {
++        js_debugger_watch_report(info, ctx, w, was_present ? old : JS_UNDEFINED, kind > 0 ? now : JS_UNDEFINED);
+         hit = 1;
++      }
++      JS_FreeValue(ctx, old);
+     } else {
+       JS_FreeValue(ctx, now);
+     }
+@@ -1572,6 +1639,8 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+     return;
+   info->is_debugging = 1;
+   info->ctx = ctx;
++  /* the interpreter looks for a forced return after every check it makes */
++  info->can_return = 1;
+ 
+   if(!info->attempted_connect) {
+     info->attempted_connect = 1;
+@@ -1775,6 +1844,7 @@ process:
+ fail:
+   js_debugger_free(JS_GetRuntime(ctx), info);
+ done:
++  info->can_return = 0;
+   info->is_debugging = 0;
+   info->ctx = NULL;
+ }
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index 67ab5c9..bed1926 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -92,6 +92,13 @@ typedef struct JSDebuggerInfo {
+   struct JSDebuggerWatch* watches;
+   int watch_count;
+   uint32_t watch_next_id;
++  /* [{dataId, old, new}] of the watches behind the current 'data breakpoint' stop */
++  JSValue watch_hits;
++  int has_watch_hits;
++  /* forceReturn: the interpreter leaves this frame with return_value at its next opcode */
++  void* return_frame;
++  JSValue return_value;
++  int can_return; /* stopped in a check of the interpreter, not on an exception */
+ } JSDebuggerInfo;
+ 
+ void js_debugger_new_context(JSContext* ctx);
+@@ -140,6 +147,7 @@ JSValue js_debugger_contexts(JSContext* ctx);
+ JSValue js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc);
+ int js_debugger_function_identity(JSContext* ctx, JSAtom* filename, JSAtom* name, int* line);
+ int js_debugger_memory(JSContext* ctx, JSValueConst obj, uint8_t** pdata, size_t* plen);
++int js_debugger_can_return(JSContext* ctx);
+ int js_debugger_watch_read(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValue* out);
+ int js_debugger_same_value(JSContext* ctx, JSValueConst a, JSValueConst b);
+ 
+diff --git a/quickjs.c b/quickjs.c
+index 49d0438..b255c20 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -17825,6 +17825,12 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+     JSVarRef **var_refs;
+     size_t alloca_size;
+ 
++#ifdef QUICKJS_DEBUGGER
++/* forceReturn: the debugger asked, at the check just made, to leave this frame */
++#define FORCED_RETURN_CHECK \
++    if (unlikely(rt->debugger_info.return_frame == sf)) \
++        goto forced_return;
++#endif
+ #if !DIRECT_DISPATCH
+ #define SWITCH(pc)      switch (opcode = *pc++)
+ #ifdef QUICKJS_DEBUGGER
+@@ -17832,6 +17838,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+     case op: \
+         if (caller_ctx->rt->debugger_info.transport_close) \
+             js_debugger_check(ctx, pc); \
++        FORCED_RETURN_CHECK \
+         stub_##op
+ #else
+ #define CASE(op)        case op
+@@ -17872,6 +17879,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef QUICKJS_DEBUGGER
+ #define CASE(op) \
+     case_debugger_##op: js_debugger_check(ctx, pc); \
++        FORCED_RETURN_CHECK \
+     case_##op
+ #else
+ #define CASE(op)        case_##op
+@@ -17982,6 +17990,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+ #ifdef QUICKJS_DEBUGGER
+         sf->cur_pc = pc + 1;
+         js_debugger_check(ctx, NULL);
++        FORCED_RETURN_CHECK
+ #endif
+ 
+         SWITCH(pc) {
+@@ -20662,6 +20671,15 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         }
+     }
+     ret_val = JS_EXCEPTION;
++#ifdef QUICKJS_DEBUGGER
++    if (0) {
++    forced_return:
++        ret_val = rt->debugger_info.return_value;
++        rt->debugger_info.return_value = JS_UNDEFINED;
++        rt->debugger_info.return_frame = NULL;
++        goto done;
++    }
++#endif
+     /* the local variables are freed by the caller in the generator
+        case. Hence the label 'done' should never be reached in a
+        generator function. */
+@@ -61784,6 +61802,23 @@ js_debugger_current_frame(JSContext* ctx) {
+   return ctx->rt->current_stack_frame;
+ }
+ 
++/* an ordinary function with a caller: generators, async functions and derived
++   constructors expect more of a return than a value */
++int
++js_debugger_can_return(JSContext* ctx) {
++  JSStackFrame* sf = ctx->rt->current_stack_frame;
++  JSFunctionBytecode* b;
++  JSObject* p;
++
++  if(!sf || !sf->prev_frame || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
++    return 0;
++  p = JS_VALUE_GET_OBJ(sf->cur_func);
++  if(!js_class_has_bytecode(p->class_id))
++    return 0;
++  b = p->u.func.function_bytecode;
++  return b->func_kind == JS_FUNC_NORMAL && !b->is_derived_class_constructor;
++}
++
+ uint32_t
+ js_debugger_stack_depth(JSContext* ctx) {
+   uint32_t stack_index = 0;

@@ -92,6 +92,13 @@ typedef struct JSDebuggerInfo {
   struct JSDebuggerWatch* watches;
   int watch_count;
   uint32_t watch_next_id;
+  /* [{dataId, old, new}] of the watches behind the current 'data breakpoint' stop */
+  JSValue watch_hits;
+  int has_watch_hits;
+  /* forceReturn: the interpreter leaves this frame with return_value at its next opcode */
+  void* return_frame;
+  JSValue return_value;
+  int can_return; /* stopped in a check of the interpreter, not on an exception */
 } JSDebuggerInfo;
 
 void js_debugger_new_context(JSContext* ctx);
@@ -140,6 +147,7 @@ JSValue js_debugger_contexts(JSContext* ctx);
 JSValue js_debugger_disassemble(JSContext* ctx, int frame, const uint8_t* cur_pc);
 int js_debugger_function_identity(JSContext* ctx, JSAtom* filename, JSAtom* name, int* line);
 int js_debugger_memory(JSContext* ctx, JSValueConst obj, uint8_t** pdata, size_t* plen);
+int js_debugger_can_return(JSContext* ctx);
 int js_debugger_watch_read(JSContext* ctx, JSValueConst obj, JSAtom atom, JSValue* out);
 int js_debugger_same_value(JSContext* ctx, JSValueConst a, JSValueConst b);
 

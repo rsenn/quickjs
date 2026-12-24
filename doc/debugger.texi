@@ -306,7 +306,10 @@ back between two checks is not seen; only data properties of ordinary objects
 and arrays can be watched, not accessors, proxies, typed array elements or
 lazily initialized built-in properties; local variables of a frame cannot be
 watched (they are not object properties). A watch keeps its object alive until
-it is replaced. Stop reason @code{data breakpoint}.
+it is replaced. Stop reason @code{data breakpoint}; the @code{StoppedEvent}
+then has @code{hits:[@{dataId,old,new@}]}, the values as text
+(@code{"undefined"} also for a property that did not or does not exist; an
+array is given as @code{Array (N)}).
 
 @chapter Requests
 @anchor{Requests}
@@ -343,6 +346,14 @@ Run until the current function returns, stop in the caller.
 @item pause
 Not a resume: answers at once and sends a @code{StoppedEvent} with reason
 @code{pause}. Used while the engine is stopped at a check point to re-stop.
+@item forceReturn
+Args @code{@{expression?@}}. Leaves the innermost frame with the value of
+@code{expression}, evaluated in that frame (@code{undefined} without one), then
+stops in the caller with reason @code{stepOut}. The rest of the function does
+not run, @code{finally} blocks and iterators being closed included. Unlike the
+others this answers with a body: empty on success, else @code{error}, and the
+program stays stopped. Refused for generator and async functions, derived class
+constructors, the outermost frame, and exception stops.
 @end table
 
 @section Stack and variables

@@ -245,6 +245,10 @@ js_send_stopped_event(JSDebuggerInfo* info, const char* reason) {
   JS_SetPropertyStr(ctx, event, "reason", JS_NewString(ctx, reason));
   int64_t id = (int64_t)info->ctx;
   JS_SetPropertyStr(ctx, event, "thread", JS_NewInt64(ctx, id));
+  if(info->has_watch_hits) {
+    JS_SetPropertyStr(ctx, event, "hits", info->watch_hits);
+    info->has_watch_hits = 0;
+  }
   js_transport_send_event(info, event);
 }
 
@@ -380,6 +384,12 @@ js_debugger_watches_free(JSRuntime* rt, JSDebuggerInfo* info) {
     js_free_rt(rt, info->watches);
   info->watches = NULL;
   info->watch_count = 0;
+  if(info->has_watch_hits)
+    JS_FreeValueRT(rt, info->watch_hits);
+  if(info->return_frame)
+    JS_FreeValueRT(rt, info->return_value);
+  info->has_watch_hits = 0;
+  info->return_frame = NULL;
 }
 
 /* args.granularity == "instruction" (next and stepIn) */
@@ -474,6 +484,37 @@ js_process_request(JSDebuggerInfo* info, struct DebuggerSuspendedState* state, J
       info->stepping = JS_DEBUGGER_STEP_INSN_IN;
     js_transport_send_response(info, request, JS_UNDEFINED);
     info->is_paused = 0;
+  } else if(strcmp("forceReturn", command) == 0) {
+    /* return args.expression (or undefined) from the innermost frame, then stop in the caller */
+    JSValue args = JS_GetPropertyStr(ctx, request, "args"), expression = JS_GetPropertyStr(ctx, args, "expression");
+    JSValue body = JS_NewObject(ctx), value = JS_UNDEFINED;
+    const char* why = NULL;
+
+    if(!info->can_return || !js_debugger_can_return(ctx))
+      why = "cannot return from this frame here";
+    else if(JS_IsString(expression)) {
+      value = js_debugger_evaluate(ctx, 0, expression);
+      if(JS_IsException(value)) {
+        JSValue exception = JS_GetException(ctx);
+        js_debugger_get_value(ctx, exception, body, "error");
+        JS_FreeValue(ctx, exception);
+        value = JS_UNDEFINED;
+        why = "";
+      }
+    }
+    if(!why) {
+      info->return_frame = js_debugger_current_frame(ctx);
+      info->return_value = value;
+      info->stepping = JS_DEBUGGER_STEP_OUT;
+      info->step_over = js_debugger_current_location(ctx, state->cur_pc);
+      info->step_depth = js_debugger_stack_depth(ctx);
+      info->is_paused = 0;
+    } else if(*why) {
+      JS_SetPropertyStr(ctx, body, "error", JS_NewString(ctx, why));
+    }
+    JS_FreeValue(ctx, expression);
+    JS_FreeValue(ctx, args);
+    js_transport_send_response(info, request, body);
   } else if(strcmp("stepOut", command) == 0) {
     info->stepping = JS_DEBUGGER_STEP_OUT;
     info->step_over = js_debugger_current_location(ctx, state->cur_pc);
@@ -1530,6 +1571,27 @@ js_debugger_instruction_breakpoint_wanted(JSDebuggerInfo* info, JSContext* ctx, 
   return stop;
 }
 
+/* add {dataId, old, new} to the hits the stop event will carry */
+static void
+js_debugger_watch_report(JSDebuggerInfo* info, JSContext* ctx, JSDebuggerWatch* w, JSValueConst old, JSValueConst now) {
+  JSValue hit = JS_NewObject(ctx), length;
+  uint32_t n = 0;
+  char id[24];
+
+  if(!info->has_watch_hits) {
+    info->watch_hits = JS_NewArray(ctx);
+    info->has_watch_hits = 1;
+  }
+  snprintf(id, sizeof(id), "%u", w->id);
+  JS_SetPropertyStr(ctx, hit, "dataId", JS_NewString(ctx, id));
+  js_debugger_get_value(ctx, old, hit, "old");
+  js_debugger_get_value(ctx, now, hit, "new");
+  length = JS_GetPropertyStr(ctx, info->watch_hits, "length");
+  JS_ToUint32(ctx, &n, length);
+  JS_FreeValue(ctx, length);
+  JS_SetPropertyUint32(ctx, info->watch_hits, n, hit);
+}
+
 /* did a watched property change since the last check (or since the
    program was resumed)? the snapshot is updated, so a change reports once */
 static int
@@ -1548,11 +1610,16 @@ js_debugger_watch_hit(JSDebuggerInfo* info, JSContext* ctx) {
       continue;
     changed = (kind > 0) != w->present || (kind > 0 && !js_debugger_same_value(ctx, now, w->last));
     if(changed) {
-      JS_FreeValue(ctx, w->last);
+      JSValue old = w->last;
+      int was_present = w->present;
+
       w->last = now;
       w->present = kind > 0;
-      if(js_debugger_record_stops(ctx, w->record))
+      if(js_debugger_record_stops(ctx, w->record)) {
+        js_debugger_watch_report(info, ctx, w, was_present ? old : JS_UNDEFINED, kind > 0 ? now : JS_UNDEFINED);
         hit = 1;
+      }
+      JS_FreeValue(ctx, old);
     } else {
       JS_FreeValue(ctx, now);
     }
@@ -1572,6 +1639,8 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
     return;
   info->is_debugging = 1;
   info->ctx = ctx;
+  /* the interpreter looks for a forced return after every check it makes */
+  info->can_return = 1;
 
   if(!info->attempted_connect) {
     info->attempted_connect = 1;
@@ -1775,6 +1844,7 @@ process:
 fail:
   js_debugger_free(JS_GetRuntime(ctx), info);
 done:
+  info->can_return = 0;
   info->is_debugging = 0;
   info->ctx = NULL;
 }
