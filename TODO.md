@@ -31,9 +31,9 @@ debugger.
 
 ### Open: not started
 
-- [ ] Adapter: `granularity: "instruction"` on `next`/`stepIn` (engine done, patch 016): advertise
-  `supportsSteppingGranularity`, pass `args.granularity` through, test in `dap-features.js`, README line.
 - [ ] Data breakpoints on frame locals (needs a different snapshot source than an object property).
+- [ ] Unverified: instruction stepping (adapter done, uncommitted in qjs-debugger): real VS Code disassembly
+  view, the self-jump edge (`while(1);`), no specific tests for the hitCondition and multi-byte `bytes` fixes.
 - [ ] Unverified (adapter side of group 4 is done, uncommitted in qjs-debugger): real VS Code (hex editor,
   disassembly view); data breakpoints with condition/hitCondition and instruction breakpoints with
   condition/hitCondition (pass-through only); a disassemble reference that outlived a resume (stale frame
