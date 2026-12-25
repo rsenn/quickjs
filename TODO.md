@@ -46,3 +46,10 @@ debugger.
   watches.
 
 Mark an item `[~]` when picking it up and delete it when its patch is committed.
+
+## debugger: speed while attached, and leftovers
+
+- [ ] not approved yet: keep frames on the normal table while attached until a
+  breakpoint, step or watch needs checks
+- [ ] `insn_repeat` in `js_debugger_check()` was there for stacked labels; check
+  whether it now hides a repeated instruction breakpoint on a self-jump
