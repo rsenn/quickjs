@@ -1,0 +1,25 @@
+diff --git a/quickjs.c b/quickjs.c
+index b255c20..73ca818 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -17991,6 +17991,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
+         sf->cur_pc = pc + 1;
+         js_debugger_check(ctx, NULL);
+         FORCED_RETURN_CHECK
++#if DIRECT_DISPATCH
++        /* that check may be the one that connected: without this, the outermost function would run on the table
++           chosen before, and no breakpoint in it would stop */
++        active_dispatch_table = caller_ctx->rt->debugger_info.transport_close ? debugger_dispatch_table : dispatch_table;
++#endif
+ #endif
+ 
+         SWITCH(pc) {
+@@ -62030,7 +62035,7 @@ js_debugger_local_variables(JSContext* ctx, int stack_index) {
+ 
+   // put exceptions on the top stack frame
+   if(stack_index == 0 && !JS_IsNull(ctx->rt->current_exception) &&
+-     !JS_IsUndefined(ctx->rt->current_exception))
++     !JS_IsUndefined(ctx->rt->current_exception) && !JS_IsUninitialized(ctx->rt->current_exception))
+     JS_SetPropertyStr(ctx, ret, "<exception>", JS_DupValue(ctx, ctx->rt->current_exception));
+ 
+   JSStackFrame* sf;
