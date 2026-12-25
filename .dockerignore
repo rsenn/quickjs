@@ -1,0 +1,16 @@
+.git
+build
+inst
+*.o
+*.a
+*.so
+*.log
+*.tmp
+node_modules
+qjs-opencv
+qjs-glfw
+qjs-nanovg
+qjs-imgui
+qjs-net
+qjs-rgfw
+qjs-sound
