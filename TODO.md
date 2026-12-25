@@ -46,6 +46,14 @@ debugger.
   watches.
 
 Mark an item `[~]` when picking it up and delete it when its patch is committed.
+- [ ] quickjs-libc: `js_os_poll` busy-spins when a read handler's fd is in a permanent
+  POLLHUP/POLLERR state (deleted pty, closed peer socket): poll() returns ready every
+  iteration, read() gives EOF, the JS handler is never unregistered/removed, so
+  `js_std_loop` degrades to a ~20k–3000 iters/s no-op loop at 100% CPU (seen in
+  `qjsm repl.js` after its pty died, and in the phalanx web server on a stale socket).
+  Fix: drop (or close) an `os_rw_handlers` entry whose poll event includes POLLHUP/
+  POLLNVAL/EOF read of 0; also consider a poll fallback to 100ms when no real event
+  is pending. Observed 2025-11: two qjsm processes at 44–59% CPU killed after strace/gdb.
 
 ## debugger: speed while attached, and leftovers
 
