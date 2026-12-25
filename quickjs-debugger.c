@@ -1738,8 +1738,18 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
 
     // all step operations need to ignore their step location, as those
     // may be on a breakpoint.
-    if(!step_suspended && info->step_depth == depth && location.filename == info->step_over.filename && location.line == info->step_over.line && location.column == info->step_over.column)
-      goto done;
+    if(!step_suspended && info->step_depth == depth && location.filename == info->step_over.filename && location.line == info->step_over.line && location.column == info->step_over.column) {
+      /* but a breakpoint is marked only where execution enters its line:
+         arriving there again is a new hit, and the body of a one-line loop
+         never leaves the statement the request started in */
+      const uint8_t* pc = cur_pc ? cur_pc : js_debugger_current_pc(ctx);
+      int same = frame == info->last_check_frame && pc == info->last_check_pc;
+      if(same || !js_debugger_check_breakpoint(ctx, info->breakpoints_dirty_counter, cur_pc)) {
+        info->last_check_frame = frame;
+        info->last_check_pc = pc;
+        goto done;
+      }
+    }
   }
   info->awaiting_frame = NULL;
 
