@@ -1,0 +1,129 @@
+diff --git a/quickjs.c b/quickjs.c
+index 6fc4fd9..c3b1f8d 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -62137,6 +62137,85 @@ done:
+   return ret;
+ }
+ 
++/* the chain of functions from `outer` down to `b` in path[]; returns its
++   length, 0 if `b` is not defined inside `outer` */
++static int
++js_debugger_function_path(JSFunctionBytecode* outer, JSFunctionBytecode* b, JSFunctionBytecode** path, int depth, int max) {
++  if(depth >= max)
++    return 0;
++
++  path[depth] = outer;
++  if(outer == b)
++    return depth + 1;
++
++  for(int i = 0; i < outer->cpool_count; i++)
++    if(JS_VALUE_GET_TAG(outer->cpool[i]) == JS_TAG_FUNCTION_BYTECODE) {
++      int n = js_debugger_function_path(JS_VALUE_GET_PTR(outer->cpool[i]), b, path, depth + 1, max);
++
++      if(n)
++        return n;
++    }
++
++  return 0;
++}
++
++/* a function captures only the module bindings its body names: make all the
++   others visible to an expression evaluated in its frame. appends them to the
++   closure variables of `fd` and returns the var_refs array those index (the
++   frame function's own, then the module's), or NULL if there is nothing to add */
++static JSVarRef**
++js_debugger_add_module_variables(JSContext* ctx, JSFunctionDef* fd, JSFunctionBytecode* b, JSVarRef** var_refs) {
++  struct list_head* el;
++  JSFunctionBytecode* path[64];
++
++  list_for_each(el, &ctx->loaded_modules) {
++    JSModuleDef* m = list_entry(el, JSModuleDef, link);
++    JSObject* mf;
++    JSFunctionBytecode* mb;
++    JSVarRef** refs;
++    int n, count = b->closure_var_count;
++
++    if(JS_VALUE_GET_TAG(m->func_obj) != JS_TAG_OBJECT)
++      continue;
++    mf = JS_VALUE_GET_OBJ(m->func_obj);
++    if(!js_class_has_bytecode(mf->class_id) || !mf->u.func.var_refs)
++      continue;
++    mb = mf->u.func.function_bytecode;
++    n = js_debugger_function_path(mb, b, path, 0, countof(path));
++    if(n < 2 || !mb->closure_var_count)
++      continue;
++
++    refs = js_malloc(ctx, sizeof(refs[0]) * (b->closure_var_count + mb->closure_var_count));
++    if(!refs)
++      return NULL;
++    if(b->closure_var_count)
++      memcpy(refs, var_refs, sizeof(refs[0]) * b->closure_var_count);
++
++    for(int i = 0; i < mb->closure_var_count; i++) {
++      JSClosureVar* cv = &mb->closure_var[i];
++      BOOL shadowed = FALSE;
++
++      if((cv->closure_type != JS_CLOSURE_MODULE_DECL && cv->closure_type != JS_CLOSURE_MODULE_IMPORT) || !mf->u.func.var_refs[i])
++        continue;
++
++      /* redeclared by the function itself or one in between: if that one is
++         out of reach, showing the module's value instead would mislead */
++      for(int k = 0; k < n && !shadowed; k++)
++        for(int j = 0; j < path[k]->arg_count + path[k]->var_count; j++)
++          if(path[k]->vardefs[j].var_name == cv->var_name)
++            shadowed = TRUE;
++
++      if(shadowed || add_closure_var(ctx, fd, JS_CLOSURE_REF, count, cv->var_name, cv->is_const, cv->is_lexical, cv->var_kind) < 0)
++        continue;
++      refs[count++] = mf->u.func.var_refs[i];
++    }
++
++    return refs;
++  }
++
++  return NULL;
++}
++
+ /* debugger needs ability to eval at any stack frame */
+ static JSValue
+ js_debugger_eval(JSContext* ctx,
+@@ -62150,7 +62229,7 @@ js_debugger_eval(JSContext* ctx,
+   JSParseState s1, *s = &s1;
+   int err, js_mode;
+   JSValue fun_obj, ret_val;
+-  JSVarRef** var_refs;
++  JSVarRef **var_refs, **module_refs = NULL;
+   JSFunctionBytecode* b;
+   JSFunctionDef* fd;
+ 
+@@ -62181,6 +62260,9 @@ js_debugger_eval(JSContext* ctx,
+   if(b) {
+     if(add_closure_variables(ctx, fd, b, scope_idx))
+       goto fail;
++    module_refs = js_debugger_add_module_variables(ctx, fd, b, var_refs);
++    if(module_refs)
++      var_refs = module_refs;
+   }
+   fd->module = NULL;
+   s->is_module = 0;
+@@ -62208,6 +62290,8 @@ js_debugger_eval(JSContext* ctx,
+     JSValue func;
+ 
+     func = js_closure(ctx, fun_obj, var_refs, sf, TRUE);
++    js_free(ctx, module_refs);
++    module_refs = NULL;
+     if(JS_IsException(func))
+       goto fail1;
+     fp = JS_VALUE_GET_OBJ(func);
+@@ -62230,8 +62314,10 @@ js_debugger_eval(JSContext* ctx,
+     }
+     JS_FreeValue(ctx, func);
+   }
++  js_free(ctx, module_refs);
+   return ret_val;
+ fail1:
++  js_free(ctx, module_refs);
+   return JS_EXCEPTION;
+ }
+ 
