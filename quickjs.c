@@ -17857,15 +17857,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         [ OP_COUNT ... 255 ] = &&case_default
     };
 #ifdef QUICKJS_DEBUGGER
+    /* every opcode goes through one check stub, then on to dispatch_table */
     static const void * const debugger_dispatch_table[256] = {
-#define DEF(id, size, n_pop, n_push, f) && case_debugger_OP_ ## id,
-#if SHORT_OPCODES
-#define def(id, size, n_pop, n_push, f)
-#else
-#define def(id, size, n_pop, n_push, f) && case_default,
-#endif
-#include "quickjs-opcode.h"
-        [ OP_COUNT ... 255 ] = &&case_default
+        [ 0 ... 255 ] = &&case_debugger
     };
 #endif /* QUICKJS_DEBUGGER */
 #ifdef QUICKJS_DEBUGGER
@@ -17876,14 +17870,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef OPCODE_ASM_LABEL
 #define CASE(op)        case_ ## op: asm volatile("label_" #op ":\n.globl label_" #op); dummy_case_ ## op
 #else
-#ifdef QUICKJS_DEBUGGER
-#define CASE(op) \
-    case_debugger_##op: js_debugger_check(ctx, pc); \
-        FORCED_RETURN_CHECK \
-    case_##op
-#else
 #define CASE(op)        case_##op
-#endif
 #endif
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
@@ -17996,6 +17983,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     } while (0)
 
  restart:
+#if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
+    /* entered only by goto from debugger_dispatch_table. the check must not sit
+       in front of the case labels: stacked labels would fall into it */
+    if (0) {
+    case_debugger:
+        js_debugger_check(ctx, pc);
+        FORCED_RETURN_CHECK
+        goto *dispatch_table[opcode];
+    }
+#endif
     for(;;) {
         int call_argc;
         JSValue *call_argv;
@@ -18004,7 +18001,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
            the first opcode, as with the per-opcode checks) */
 #ifdef QUICKJS_DEBUGGER
         sf->cur_pc = pc + 1;
-        js_debugger_check(ctx, NULL);
+        /* without a transport only the first call has work to do: the
+           connect or listen asked for by the environment */
+        if (unlikely(rt->debugger_info.transport_close || !rt->debugger_info.attempted_wait))
+            js_debugger_check(ctx, NULL);
         FORCED_RETURN_CHECK
         /* that check may be the one that connected: without this, the outermost function would run on the table
            chosen before, and no breakpoint in it would stop */

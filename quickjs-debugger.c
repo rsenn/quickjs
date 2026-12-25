@@ -1655,7 +1655,10 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
       fflush(stdout);*/
       js_debugger_connect(ctx, address);
     }
-  } else if(!info->attempted_wait) {
+  }
+
+  /* in the same check: a program that makes no further call has no second one */
+  if(!info->attempted_wait) {
     info->attempted_wait = 1;
     char* address = getenv("QUICKJS_DEBUG_LISTEN_ADDRESS");
     if(address != NULL && !info->transport_close) {
@@ -1671,7 +1674,7 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
   struct JSDebuggerLocation location;
   int depth;
 
-  // the same opcode is checked once per grouped case label: only the first counts
+  // an opcode checked a second time in a row counts only once
   void* insn_frame = js_debugger_current_frame(ctx);
   const uint8_t* insn_pc = cur_pc;
   int insn_repeat = cur_pc && insn_frame == info->insn_frame && insn_pc == info->insn_pc;
