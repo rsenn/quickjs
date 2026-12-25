@@ -68,16 +68,20 @@ static int
 js_transport_write_message_newline(JSDebuggerInfo* info, const char* value, size_t len) {
   // length prefix is 8 hex followed by newline = 012345678\n
   // not efficient, but protocol is then human readable.
-  char message_length[10];
-  message_length[9] = '\0';
-  sprintf(message_length, "%08x\n", (int)len + 1);
-  if(!js_transport_write_fully(info, message_length, 9))
+  // header, value and newline go out in one write: written apart, Nagle's
+  // algorithm holds each tail back until the peer's delayed ACK (~40 ms)
+  char* message = malloc(9 + len + 2);
+  int ret;
+
+  if(!message)
     return 0;
-  int ret = js_transport_write_fully(info, value, len);
-  if(!ret)
-    return ret;
-  char newline[2] = {'\n', '\0'};
-  return js_transport_write_fully(info, newline, 1);
+
+  snprintf(message, 10, "%08x\n", (unsigned)(len + 1));
+  memcpy(message + 9, value, len);
+  message[9 + len] = '\n';
+  ret = js_transport_write_fully(info, message, 9 + len + 1);
+  free(message);
+  return ret;
 }
 
 static int

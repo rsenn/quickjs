@@ -8,6 +8,7 @@
 #include "quickjs-debugger.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #include <string.h>
 #ifdef HAVE_NETDB_H
@@ -147,6 +148,15 @@ js_debugger_parse_sockaddr(const char* address) {
   }
 }
 
+/* without this Nagle's algorithm holds a message that follows another one
+   back until the peer's delayed ACK (~40 ms) */
+static void
+js_transport_nodelay(int fd) {
+  int on = 1;
+
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+}
+
 void
 js_debugger_connect(JSContext* ctx, const char* address) {
   struct sockaddr_in addr = js_debugger_parse_sockaddr(address);
@@ -160,6 +170,7 @@ js_debugger_connect(JSContext* ctx, const char* address) {
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));
+  js_transport_nodelay(client);
   data->handle = client;
   js_debugger_attach(ctx, js_transport_read, js_transport_write, js_transport_peek, js_transport_close, data);
 }
@@ -202,6 +213,7 @@ js_debugger_wait_connection(JSContext* ctx, const char* address) {
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));
+  js_transport_nodelay(client);
   data->handle = client;
   js_debugger_attach(ctx, js_transport_read, js_transport_write, js_transport_peek, js_transport_close, data);
 }

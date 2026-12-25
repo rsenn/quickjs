@@ -130,6 +130,15 @@ js_debugger_parse_sockaddr(const char* address) {
   return addr;
 }
 
+/* without this Nagle's algorithm holds a message that follows another one
+   back until the peer's delayed ACK (~40 ms) */
+static void
+js_transport_nodelay(SOCKET fd) {
+  int on = 1;
+
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&on, sizeof(on));
+}
+
 void
 js_debugger_connect(JSContext* ctx, const char* address) {
   WSADATA d;
@@ -145,6 +154,7 @@ js_debugger_connect(JSContext* ctx, const char* address) {
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));
+  js_transport_nodelay(client);
   data->handle = client;
   js_debugger_attach(ctx, js_transport_read, js_transport_write, js_transport_peek, js_transport_close, data);
 }
@@ -175,6 +185,7 @@ js_debugger_wait_connection(JSContext* ctx, const char* address) {
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));
+  js_transport_nodelay(client);
   data->handle = client;
   js_debugger_attach(ctx, js_transport_read, js_transport_write, js_transport_peek, js_transport_close, data);
 }
