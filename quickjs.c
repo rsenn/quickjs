@@ -17980,6 +17980,21 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
 
+    /* the debugger can attach while this frame runs: at an interrupt poll of its own, or in a callee */
+#if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
+#define SELECT_DISPATCH_TABLE() (active_dispatch_table = caller_ctx->rt->debugger_info.transport_close ? debugger_dispatch_table : dispatch_table)
+#else
+#define SELECT_DISPATCH_TABLE() ((void)0)
+#endif
+#define POLL_INTERRUPTS() \
+    do { \
+        if (unlikely(--ctx->interrupt_counter <= 0)) { \
+            if (__js_poll_interrupts(ctx)) \
+                goto exception; \
+            SELECT_DISPATCH_TABLE(); \
+        } \
+    } while (0)
+
  restart:
     for(;;) {
         int call_argc;
@@ -17991,11 +18006,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sf->cur_pc = pc + 1;
         js_debugger_check(ctx, NULL);
         FORCED_RETURN_CHECK
-#if DIRECT_DISPATCH
         /* that check may be the one that connected: without this, the outermost function would run on the table
            chosen before, and no breakpoint in it would stop */
-        active_dispatch_table = caller_ctx->rt->debugger_info.transport_close ? debugger_dispatch_table : dispatch_table;
-#endif
+        SELECT_DISPATCH_TABLE();
 #endif
 
         SWITCH(pc) {
@@ -18315,6 +18328,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
+                SELECT_DISPATCH_TABLE();
                 if (opcode == OP_tail_call)
                     goto done;
                 for(i = -1; i < call_argc; i++)
@@ -18334,6 +18348,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                                      call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
+                SELECT_DISPATCH_TABLE();
                 for(i = -2; i < call_argc; i++)
                     JS_FreeValue(ctx, call_argv[i]);
                 sp -= call_argc + 2;
@@ -18351,6 +18366,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
+                SELECT_DISPATCH_TABLE();
                 if (opcode == OP_tail_call_method)
                     goto done;
                 for(i = -2; i < call_argc; i++)
@@ -18379,6 +18395,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 ret_val = js_function_apply(ctx, sp[-3], 2, (JSValueConst *)&sp[-2], magic);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
+                SELECT_DISPATCH_TABLE();
                 JS_FreeValue(ctx, sp[-3]);
                 JS_FreeValue(ctx, sp[-2]);
                 JS_FreeValue(ctx, sp[-1]);
@@ -18944,19 +18961,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_goto):
             pc += (int32_t)get_u32(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            POLL_INTERRUPTS();
             BREAK;
 #if SHORT_OPCODES
         CASE(OP_goto16):
             pc += (int16_t)get_u16(pc);
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            POLL_INTERRUPTS();
             BREAK;
         CASE(OP_goto8):
             pc += (int8_t)pc[0];
-            if (unlikely(js_poll_interrupts(ctx)))
-                goto exception;
+            POLL_INTERRUPTS();
             BREAK;
 #endif
         CASE(OP_if_true):
@@ -18975,8 +18989,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
+                POLL_INTERRUPTS();
             }
             BREAK;
         CASE(OP_if_false):
@@ -18996,8 +19009,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (!res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
+                POLL_INTERRUPTS();
             }
             BREAK;
 #if SHORT_OPCODES
@@ -19017,8 +19029,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
+                POLL_INTERRUPTS();
             }
             BREAK;
         CASE(OP_if_false8):
@@ -19037,8 +19048,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (!res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                if (unlikely(js_poll_interrupts(ctx)))
-                    goto exception;
+                POLL_INTERRUPTS();
             }
             BREAK;
 #endif
