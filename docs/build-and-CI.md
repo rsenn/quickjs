@@ -564,9 +564,6 @@ tested on the device when wanted.
   extra compiler package is needed; docker 29.1.3 works for the user; qemu-aarch64 is 8.2.2.
 - Not present: an aarch64 cross gcc or sysroot, `debootstrap`, `podman`, a current Android NDK (only
   `/opt/android-ndk-r10e`, far too old; `/opt/android-cmake` is a stub toolchain file).
-- Devices for confirmation: the sites `raspi4` (Raspberry Pi 4, **Debian 11 bullseye**, glibc 2.31, cmake 3.18.4,
-  gcc 10.2, 4 cpus, 1.8 GB RAM, 12 GB free, ssh without password) and `termux` (phone) in the remote-targets
-  skill's `sites.yaml`.
 
 ### 4.2 Principle: the workflow is a thin wrapper
 
