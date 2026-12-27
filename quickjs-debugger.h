@@ -10,6 +10,13 @@
 extern "C" {
 #endif
 
+// a lexical scope of a function: its source range (line and column from 1,
+// the end excluded) and the last variable visible in it
+typedef struct JSDebuggerScope {
+  uint32_t start_line, start_col, end_line, end_col;
+  int first;
+} JSDebuggerScope;
+
 typedef struct JSDebuggerFunctionInfo {
   // same length as byte_code_buf.
   uint8_t* breakpoints;
@@ -17,6 +24,9 @@ typedef struct JSDebuggerFunctionInfo {
   int last_line_num;
   // of a module function: the offset of its first opcode past the prologue
   uint32_t body_pc;
+  // only where a block has variables of its own, else NULL
+  JSDebuggerScope* scopes;
+  int scope_count;
 } JSDebuggerFunctionInfo;
 
 typedef struct JSDebuggerLocation {
@@ -171,6 +181,8 @@ JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* c
 
 // checks to see if a breakpoint exists on the current pc.
 // calls back into js_debugger_file_breakpoints.
+// the frame only learns its pc at calls and throws; a stop needs it for eval
+void js_debugger_set_pc(JSContext* ctx, const uint8_t* cur_pc);
 // whether the current function is at the prologue of a module
 int js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc);
 int js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc);

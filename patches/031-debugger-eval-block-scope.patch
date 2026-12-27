@@ -1,0 +1,210 @@
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 3d4e7c9..61b24b7 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -1754,6 +1754,8 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+   if(info->transport_close == NULL || js_debugger_in_prologue(ctx, cur_pc))
+     goto done;
+ 
++  js_debugger_set_pc(ctx, cur_pc);
++
+   struct JSDebuggerLocation location;
+   int depth;
+ 
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index 49ca9a8..085d45a 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -10,6 +10,13 @@
+ extern "C" {
+ #endif
+ 
++// a lexical scope of a function: its source range (line and column from 1,
++// the end excluded) and the last variable visible in it
++typedef struct JSDebuggerScope {
++  uint32_t start_line, start_col, end_line, end_col;
++  int first;
++} JSDebuggerScope;
++
+ typedef struct JSDebuggerFunctionInfo {
+   // same length as byte_code_buf.
+   uint8_t* breakpoints;
+@@ -17,6 +24,9 @@ typedef struct JSDebuggerFunctionInfo {
+   int last_line_num;
+   // of a module function: the offset of its first opcode past the prologue
+   uint32_t body_pc;
++  // only where a block has variables of its own, else NULL
++  JSDebuggerScope* scopes;
++  int scope_count;
+ } JSDebuggerFunctionInfo;
+ 
+ typedef struct JSDebuggerLocation {
+@@ -171,6 +181,8 @@ JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* c
+ 
+ // checks to see if a breakpoint exists on the current pc.
+ // calls back into js_debugger_file_breakpoints.
++// the frame only learns its pc at calls and throws; a stop needs it for eval
++void js_debugger_set_pc(JSContext* ctx, const uint8_t* cur_pc);
+ // whether the current function is at the prologue of a module
+ int js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc);
+ int js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc);
+diff --git a/quickjs.c b/quickjs.c
+index 6bd2843..7dfc13e 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -22036,6 +22036,9 @@ typedef enum JSParseExportEnum {
+ typedef struct JSVarScope {
+     int parent;  /* index into fd->scopes of the enclosing scope */
+     int first;   /* index into fd->vars of the last variable in this scope */
++#ifdef QUICKJS_DEBUGGER
++    uint32_t start, end; /* source range, end excluded */
++#endif
+ } JSVarScope;
+ 
+ typedef struct JSVarDef {
+@@ -24200,6 +24203,10 @@ static int push_scope(JSParseState *s) {
+         fd->scope_count++;
+         fd->scopes[scope].parent = fd->scope_level;
+         fd->scopes[scope].first = fd->scope_first;
++#ifdef QUICKJS_DEBUGGER
++        fd->scopes[scope].start = s->token.ptr - s->buf_start;
++        fd->scopes[scope].end = UINT32_MAX;
++#endif
+         emit_op(s, OP_enter_scope);
+         emit_u16(s, scope);
+         return fd->scope_level = scope;
+@@ -24225,6 +24232,9 @@ static void pop_scope(JSParseState *s) {
+         int scope = fd->scope_level;
+         emit_op(s, OP_leave_scope);
+         emit_u16(s, scope);
++#ifdef QUICKJS_DEBUGGER
++        fd->scopes[scope].end = s->token.ptr - s->buf_start;
++#endif
+         fd->scope_level = fd->scopes[scope].parent;
+         fd->scope_first = get_first_lexical_var(fd, fd->scope_level);
+     }
+@@ -36129,6 +36139,49 @@ static int add_global_variables(JSContext *ctx, JSFunctionDef *fd)
+ /* create a function object from a function definition. The function
+    definition is freed. All the child functions are also created. It
+    must be done this way to resolve all the variables. */
++#ifdef QUICKJS_DEBUGGER
++static void js_debugger_source_pos(JSFunctionDef *fd, uint32_t source_pos,
++                                   uint32_t *line, uint32_t *col)
++{
++    int col_num;
++
++    if (source_pos == UINT32_MAX) {
++        *line = *col = UINT32_MAX;
++        return;
++    }
++    *line = get_line_col_cached(fd->get_line_col_cache, &col_num,
++                                fd->get_line_col_cache->buf_start + source_pos) + 1;
++    *col = col_num + 1;
++}
++
++/* keep the source ranges of the scopes, for eval in a stopped frame: only
++   there if a block has variables of its own. Without them (and for a failed
++   allocation) eval falls back to the chain of the last variable */
++static void js_debugger_record_scopes(JSContext *ctx, JSFunctionBytecode *b,
++                                      JSFunctionDef *fd)
++{
++    JSDebuggerScope *sc;
++    int i;
++
++    for (i = 0; i < fd->var_count; i++) {
++        if (fd->vars[i].scope_level > fd->body_scope)
++            break;
++    }
++    if (i == fd->var_count)
++        return;
++    sc = js_malloc_rt(ctx->rt, sizeof(*sc) * fd->scope_count);
++    if (!sc)
++        return;
++    for (i = 0; i < fd->scope_count; i++) {
++        js_debugger_source_pos(fd, fd->scopes[i].start, &sc[i].start_line, &sc[i].start_col);
++        js_debugger_source_pos(fd, fd->scopes[i].end, &sc[i].end_line, &sc[i].end_col);
++        sc[i].first = fd->scopes[i].first;
++    }
++    b->debugger.scopes = sc;
++    b->debugger.scope_count = fd->scope_count;
++}
++#endif
++
+ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+ {
+     JSValue func_obj;
+@@ -36327,6 +36380,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+         b->debug.pc2line_len = fd->pc2line.size;
+         b->debug.source = fd->source;
+         b->debug.source_len = fd->source_len;
++#ifdef QUICKJS_DEBUGGER
++        js_debugger_record_scopes(ctx, b, fd);
++#endif
+     }
+     if (fd->scopes != fd->def_scope_array)
+         js_free(ctx, fd->scopes);
+@@ -36426,6 +36482,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
+ #ifdef QUICKJS_DEBUGGER
+         if (b->debugger.breakpoints)
+             js_free_rt(rt, b->debugger.breakpoints);
++        js_free_rt(rt, b->debugger.scopes);
+ #endif
+     }
+ 
+@@ -62012,6 +62069,16 @@ js_debugger_build_backtrace(JSContext* ctx, const uint8_t* cur_pc) {
+   return ret;
+ }
+ 
++void
++js_debugger_set_pc(JSContext* ctx, const uint8_t* cur_pc) {
++  JSStackFrame* sf = ctx->rt->current_stack_frame;
++  if(!cur_pc || !sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
++    return;
++  JSObject* f = JS_VALUE_GET_OBJ(sf->cur_func);
++  if(js_class_has_bytecode(f->class_id))
++    sf->cur_pc = (uint8_t*)cur_pc;
++}
++
+ int
+ js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc) {
+   JSStackFrame* sf = ctx->rt->current_stack_frame;
+@@ -62451,6 +62518,28 @@ fail1:
+   return JS_EXCEPTION;
+ }
+ 
++/* the variable whose scope_next chain has the locals visible at 'pc' */
++static int
++js_debugger_scope_at(JSContext* ctx, JSFunctionBytecode* b, uint32_t pc) {
++  int col, line, i, best = -1;
++
++  if(!b->vardefs || !b->var_count)
++    return -1;
++  if(!b->debugger.scopes || !b->has_debug)
++    return b->var_count - 1;
++  if(pc < b->debugger.body_pc)
++    pc = b->debugger.body_pc;
++  line = find_line_num(ctx, b, pc, &col);
++  /* scope 0 is the function itself; nested scopes come after their parent */
++  for(i = 1; i < b->debugger.scope_count; i++) {
++    const JSDebuggerScope* sc = &b->debugger.scopes[i];
++    if(((uint32_t)line > sc->start_line || ((uint32_t)line == sc->start_line && (uint32_t)col >= sc->start_col)) &&
++       ((uint32_t)line < sc->end_line || ((uint32_t)line == sc->end_line && (uint32_t)col < sc->end_col)))
++      best = i;
++  }
++  return best < 0 ? b->var_count - 1 : b->debugger.scopes[best].first;
++}
++
+ JSValue
+ js_debugger_evaluate(JSContext* ctx, int stack_index, JSValue expression) {
+   JSStackFrame* sf;
+@@ -62467,9 +62556,7 @@ js_debugger_evaluate(JSContext* ctx, int stack_index, JSValue expression) {
+       return JS_UNDEFINED;
+     JSFunctionBytecode* b = f->u.func.function_bytecode;
+ 
+-    // innermost declared variable: its scope_next chain reaches every
+-    // enclosing scope, so all of the function's locals are visible
+-    int scope_idx = b->vardefs && b->var_count ? b->var_count - 1 : -1;
++    int scope_idx = js_debugger_scope_at(ctx, b, sf->cur_pc - b->byte_code_buf - 1);
+     size_t len;
+     const char* str = JS_ToCStringLen(ctx, &len, expression);
+     JSValue ret = js_debugger_eval(ctx,

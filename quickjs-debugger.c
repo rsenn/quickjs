@@ -1754,6 +1754,8 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
   if(info->transport_close == NULL || js_debugger_in_prologue(ctx, cur_pc))
     goto done;
 
+  js_debugger_set_pc(ctx, cur_pc);
+
   struct JSDebuggerLocation location;
   int depth;
 
