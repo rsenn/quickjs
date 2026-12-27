@@ -674,6 +674,22 @@ function test_number_literals()
     assert_throws(SyntaxError, () => eval('0.a'));
 }
 
+/* compiling must stay linear in the number of functions with a block */
+function test_compile_time()
+{
+    function compile_ms(n) {
+        const src = "function f(p) { for (let i = 0; i < p; i++) {} }\n".repeat(n);
+        const t = Date.now();
+        for (let i = 0; i < 10; i++)
+            new Function(src);
+        return Date.now() - t;
+    }
+    const small = compile_ms(1000);
+    const big = compile_ms(4000);
+    /* 4 times the source: far below 16 times the time */
+    assert(big < 10 * small + 100, true, `${small} ms, ${big} ms`);
+}
+
 test_op1();
 test_cvt();
 test_eq();
@@ -701,3 +717,4 @@ test_parse_arrow_function();
 test_unicode_ident();
 test_global_var_opt();
 test_number_literals();
+test_compile_time();

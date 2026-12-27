@@ -36172,7 +36172,11 @@ static void js_debugger_record_scopes(JSContext *ctx, JSFunctionBytecode *b,
     sc = js_malloc_rt(ctx->rt, sizeof(*sc) * fd->scope_count);
     if (!sc)
         return;
-    for (i = 0; i < fd->scope_count; i++) {
+    /* scope 0 has no source range, and js_debugger_scope_at() skips it:
+       converting its zero position would rewind the line cache to the start
+       of the file for every function */
+    memset(&sc[0], 0, sizeof(sc[0]));
+    for (i = 1; i < fd->scope_count; i++) {
         js_debugger_source_pos(fd, fd->scopes[i].start, &sc[i].start_line, &sc[i].start_col);
         js_debugger_source_pos(fd, fd->scopes[i].end, &sc[i].end_line, &sc[i].end_col);
         sc[i].first = fd->scopes[i].first;
