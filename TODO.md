@@ -50,3 +50,12 @@ The rules for this work are in `CLAUDE.md`.
 
 - [ ] `insn_repeat` in `js_debugger_check()` was there for stacked labels; check
   whether it now hides a repeated instruction breakpoint on a self-jump
+
+## debugger: bugs logged in qjs-debugger's BUGS (one patch each, in this order; tests in qjs-debugger)
+
+- [ ] module-entry-line-1: a module with imports stops on line 1 (its link step) at entry and at a line 1
+  breakpoint, and `next` from there enters the imported module
+- [ ] eval-sibling-block-local: a block's locals are "not defined" to eval when a later block of the function
+  declares its own
+- [ ] eval-enclosing-function-local: an enclosing function's variable that the stopped function does not use
+  is "not defined" to eval; keep the no-debugger performance

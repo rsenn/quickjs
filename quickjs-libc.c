@@ -100,6 +100,7 @@ typedef sig_t sighandler_t;
 #include "cutils.h"
 #include "list.h"
 #include "quickjs-libc.h"
+#include "quickjs-debugger.h"
 
 #ifdef HAVE_QUICKJS_CONFIG_H
 #include "quickjs-config.h"
@@ -2698,6 +2699,11 @@ static int js_os_poll(JSContext *ctx)
     }
 
     nfds = poll(ts->poll_fds, nfds, min_delay);
+#ifdef QUICKJS_DEBUGGER
+    /* an idle program runs too little code to notice the attach signal from
+       its interrupt counter: the signal ends the poll() */
+    js_debugger_poll_signal(ctx);
+#endif
     if (nfds > 0) {
         list_for_each(el, &ts->os_rw_handlers) {
             rh = list_entry(el, JSOSRWHandler, link);

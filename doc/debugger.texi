@@ -59,7 +59,8 @@ quickjs debugger waiting for connection on 127.0.0.1:41231 (pid 4711)
 @item QUICKJS_DEBUG_SIGNAL=USR1|USR2|HUP|none
 Late attach (POSIX only). A process started without the variables above
 installs a handler for this signal, default @code{USR1}. The handler only
-sets a flag. At the next interrupt poll the engine opens a listener
+sets a flag. At the next interrupt poll, or at once when the
+program is idle in its event loop, the engine opens a listener
 (see @code{QUICKJS_DEBUG_SIGNAL_ADDRESS}), prints the line above on stderr
 and blocks until one client has connected. @code{none} installs no handler.
 

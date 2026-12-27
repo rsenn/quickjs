@@ -1,0 +1,38 @@
+diff --git a/doc/debugger.texi b/doc/debugger.texi
+index 54b96ff..9ad8b7b 100644
+--- a/doc/debugger.texi
++++ b/doc/debugger.texi
+@@ -59,7 +59,8 @@ quickjs debugger waiting for connection on 127.0.0.1:41231 (pid 4711)
+ @item QUICKJS_DEBUG_SIGNAL=USR1|USR2|HUP|none
+ Late attach (POSIX only). A process started without the variables above
+ installs a handler for this signal, default @code{USR1}. The handler only
+-sets a flag. At the next interrupt poll the engine opens a listener
++sets a flag. At the next interrupt poll, or at once when the
++program is idle in its event loop, the engine opens a listener
+ (see @code{QUICKJS_DEBUG_SIGNAL_ADDRESS}), prints the line above on stderr
+ and blocks until one client has connected. @code{none} installs no handler.
+ 
+diff --git a/quickjs-libc.c b/quickjs-libc.c
+index bb182da..129a6ff 100644
+--- a/quickjs-libc.c
++++ b/quickjs-libc.c
+@@ -100,6 +100,7 @@ typedef sig_t sighandler_t;
+ #include "cutils.h"
+ #include "list.h"
+ #include "quickjs-libc.h"
++#include "quickjs-debugger.h"
+ 
+ #ifdef HAVE_QUICKJS_CONFIG_H
+ #include "quickjs-config.h"
+@@ -2698,6 +2699,11 @@ static int js_os_poll(JSContext *ctx)
+     }
+ 
+     nfds = poll(ts->poll_fds, nfds, min_delay);
++#ifdef QUICKJS_DEBUGGER
++    /* an idle program runs too little code to notice the attach signal from
++       its interrupt counter: the signal ends the poll() */
++    js_debugger_poll_signal(ctx);
++#endif
+     if (nfds > 0) {
+         list_for_each(el, &ts->os_rw_handlers) {
+             rh = list_entry(el, JSOSRWHandler, link);
