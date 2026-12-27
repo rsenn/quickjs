@@ -14,7 +14,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <assert.h>
 
 __stdcall int inet_pton(int, const void*, void*);
 
@@ -101,33 +100,59 @@ js_transport_close(JSRuntime* rt, void* udata) {
   free(udata);
 }
 
-// todo: fixup asserts to return errors.
-static struct sockaddr_in
-js_debugger_parse_sockaddr(const char* address) {
+/* a failure to attach is reported and the program runs on without a debugger */
+static void
+js_debugger_error(const char* what, const char* address) {
+  fprintf(stderr, "quickjs debugger: cannot %s %s: winsock error %d\n", what, address, WSAGetLastError());
+}
+
+/* returns 0 if address is not a usable HOST[:PORT] */
+static int
+js_debugger_parse_sockaddr(const char* address, struct sockaddr_in* addr) {
   char* port_string = strstr(address, ":");
-  assert(port_string);
-
-  int port = atoi(port_string + 1);
-  assert(port);
-
+  int port = 9229;
   char host_string[256];
+
+  if(strlen(address) >= sizeof(host_string))
+    return 0;
   strcpy(host_string, address);
-  host_string[port_string - address] = 0;
+  if(port_string) {
+    port = atoi(port_string + 1);
+    if(port < 0 || port > 65535)
+      return 0;
+    host_string[port_string - address] = 0;
+  }
 
   struct hostent* host = gethostbyname(host_string);
-  struct sockaddr_in addr;
 
-  memset(&addr, 0, sizeof(addr));
-  addr.sin_family = AF_INET;
+  memset(addr, 0, sizeof(*addr));
+  addr->sin_family = AF_INET;
+  addr->sin_port = htons(port);
 
   if(host)
-    memcpy((char*)&addr.sin_addr.s_addr, (char*)host->h_addr, host->h_length);
-  else
-    inet_pton(AF_INET, host_string, &addr.sin_addr);
+    memcpy((char*)&addr->sin_addr.s_addr, (char*)host->h_addr, host->h_length);
+  else if(inet_pton(AF_INET, host_string, &addr->sin_addr) <= 0)
+    return 0;
 
-  addr.sin_port = htons(port);
+  return 1;
+}
 
-  return addr;
+/* returns 0 if winsock cannot be used or the address is invalid */
+static int
+js_debugger_startup(const char* what, const char* address, struct sockaddr_in* addr) {
+  WSADATA d;
+
+  if(WSAStartup(MAKEWORD(2, 2), &d)) {
+    fprintf(stderr, "quickjs debugger: cannot %s %s: no winsock\n", what, address);
+    return 0;
+  }
+
+  if(!js_debugger_parse_sockaddr(address, addr)) {
+    fprintf(stderr, "quickjs debugger: cannot %s %s: invalid address\n", what, address);
+    return 0;
+  }
+
+  return 1;
 }
 
 /* without this Nagle's algorithm holds a message that follows another one
@@ -141,16 +166,20 @@ js_transport_nodelay(SOCKET fd) {
 
 void
 js_debugger_connect(JSContext* ctx, const char* address) {
-  WSADATA d;
-  int err = WSAStartup(MAKEWORD(2, 3), &d);
-  assert(!err);
+  struct sockaddr_in addr;
+  SOCKET client;
 
-  struct sockaddr_in addr = js_debugger_parse_sockaddr(address);
+  if(!js_debugger_startup("connect to", address, &addr))
+    return;
 
-  int client = socket(AF_INET, SOCK_STREAM, 0);
-  assert(client > 0);
+  client = socket(AF_INET, SOCK_STREAM, 0);
 
-  assert(!connect(client, (const struct sockaddr*)&addr, sizeof(addr)));
+  if(client == INVALID_SOCKET || connect(client, (const struct sockaddr*)&addr, sizeof(addr))) {
+    js_debugger_error("connect to", address);
+    if(client != INVALID_SOCKET)
+      closesocket(client);
+    return;
+  }
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));
@@ -161,27 +190,33 @@ js_debugger_connect(JSContext* ctx, const char* address) {
 
 void
 js_debugger_wait_connection(JSContext* ctx, const char* address) {
-  WSADATA d;
-  int err = WSAStartup(MAKEWORD(2, 3), &d);
-  assert(!err);
+  struct sockaddr_in addr;
+  SOCKET server, client;
+  int exclusive = 1;
 
-  struct sockaddr_in addr = js_debugger_parse_sockaddr(address);
+  if(!js_debugger_startup("listen on", address, &addr))
+    return;
 
-  int server = socket(AF_INET, SOCK_STREAM, 0);
-  assert(server >= 0);
+  server = socket(AF_INET, SOCK_STREAM, 0);
 
-  int reuseAddress = 1;
-  assert(setsockopt(server, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuseAddress, sizeof(reuseAddress)) >= 0);
-
-  assert(bind(server, (struct sockaddr*)&addr, sizeof(addr)) >= 0);
-
-  listen(server, 1);
+  /* SO_REUSEADDR here would share a port that another program listens on */
+  if(server == INVALID_SOCKET || setsockopt(server, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive)) ||
+     bind(server, (struct sockaddr*)&addr, sizeof(addr)) || listen(server, 1)) {
+    js_debugger_error("listen on", address);
+    if(server != INVALID_SOCKET)
+      closesocket(server);
+    return;
+  }
 
   struct sockaddr_in client_addr;
-  int client_addr_size = sizeof(addr);
-  int client = accept(server, (struct sockaddr*)&client_addr, &client_addr_size);
+  int client_addr_size = sizeof(client_addr);
+
+  client = accept(server, (struct sockaddr*)&client_addr, &client_addr_size);
+  if(client == INVALID_SOCKET)
+    js_debugger_error("accept on", address);
   closesocket(server);
-  assert(client >= 0);
+  if(client == INVALID_SOCKET)
+    return;
 
   struct js_transport_data* data = (struct js_transport_data*)malloc(sizeof(struct js_transport_data));
   memset(data, 0, sizeof(js_transport_data));

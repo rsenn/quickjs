@@ -48,7 +48,5 @@ The rules for this work are in `CLAUDE.md`.
 
 ## debugger: speed while attached, and leftovers
 
-- [ ] `quickjs-debugger-transport-win.c` still asserts when it cannot connect or listen (patch 027 did the
-  unix transport); its connect is inside an `assert()`
 - [ ] `insn_repeat` in `js_debugger_check()` was there for stacked labels; check
   whether it now hides a repeated instruction breakpoint on a self-jump
