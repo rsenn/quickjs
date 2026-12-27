@@ -56,8 +56,6 @@ Mark an item `[~]` when picking it up and delete it when its patch is committed.
 
 ## debugger: speed while attached, and leftovers
 
-- [ ] add a regression test to qjs-debugger/test: `pause` while attached with nothing set (tight loop and
-  timer callbacks), then add and remove a breakpoint while the program runs
 - [ ] a worker that connects through `QUICKJS_DEBUG_ADDRESS` after the listener is gone aborts on the `!ret`
   assertion in `js_debugger_connect()` (`quickjs-debugger-transport-unix.c`)
 - [ ] `insn_repeat` in `js_debugger_check()` was there for stacked labels; check
