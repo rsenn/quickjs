@@ -17757,6 +17757,10 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     }
 
     rt->current_stack_frame = sf->prev_frame;
+#ifdef QUICKJS_DEBUGGER
+    if (unlikely(rt->debugger_info.transport_close))
+        js_debugger_poll_native(ctx);
+#endif
     return ret_val;
 }
 

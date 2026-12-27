@@ -40,6 +40,7 @@ typedef struct JSDebuggerInfo {
   int attempted_wait;
   int peek_ticks;
   int should_peek;
+  uint64_t native_poll_ms; /* last look for a message after a native call */
   char* message_buffer;
   int message_buffer_length;
   int is_debugging;
@@ -112,6 +113,7 @@ void js_debugger_exception(JSContext* ctx, JSValueConst exception);
 void js_debugger_exception_stop(JSContext* ctx, JSValueConst exception);
 void js_debugger_poll_signal(JSContext* ctx);
 void js_debugger_poll_transport(JSContext* ctx);
+void js_debugger_poll_native(JSContext* ctx);
 void js_debugger_keep_source(JSContext* ctx, const char* filename, const char* input, size_t input_len);
 void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
 void js_debugger_free_sources(JSRuntime* rt, JSDebuggerInfo* info);

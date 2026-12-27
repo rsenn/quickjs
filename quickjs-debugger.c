@@ -1,4 +1,7 @@
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <math.h>
 /*#include <sys/socket.h>
 #include <netinet/in.h>*/
@@ -2030,18 +2033,47 @@ js_debugger_is_transport_connected(JSRuntime* rt) {
   return js_debugger_info(rt)->transport_close != NULL;
 }
 
-/* frames that do not check notice a message from an interrupt poll; the next
-   opcode check reads it, where the pc is known */
+/* notice a message without waiting for the counters; the next opcode check
+   reads it, where the pc is known */
 void
 js_debugger_poll_transport(JSContext* ctx) {
   JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
 
-  if(!info->transport_close || info->checks || info->is_debugging || info->debugging_ctx == ctx)
+  if(!info->transport_close || info->is_debugging || info->debugging_ctx == ctx)
     return;
   /* an error counts as a message: the check that reads it detaches */
   if(info->should_peek || info->transport_peek(info->transport_udata)) {
     info->should_peek = 1;
     js_debugger_update_checks(JS_GetRuntime(ctx));
+  }
+}
+
+static uint64_t
+js_debugger_time_ms(void) {
+#ifdef _WIN32
+  return GetTickCount64();
+#else
+  struct timespec ts;
+
+#ifdef CLOCK_MONOTONIC_COARSE
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+  return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/* a program that waits in native calls runs too little code to reach the
+   counters: look when one returns, at most every 10 ms */
+void
+js_debugger_poll_native(JSContext* ctx) {
+  JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
+  uint64_t now = js_debugger_time_ms();
+
+  if(now - info->native_poll_ms >= 10) {
+    info->native_poll_ms = now;
+    js_debugger_poll_transport(ctx);
   }
 }
 

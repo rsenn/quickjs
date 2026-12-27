@@ -1,0 +1,117 @@
+diff --git a/doc/debugger.texi b/doc/debugger.texi
+index 3d9c81e..54b96ff 100644
+--- a/doc/debugger.texi
++++ b/doc/debugger.texi
+@@ -98,8 +98,10 @@ therefore always 9 bytes. Example:
+ The engine never sends anything unsolicited except events (@pxref{Events}).
+ A client that wants to interrupt a running program sends the @code{pause}
+ request. The engine looks for messages every few thousand calls and loop
+-iterations, and at each call from outside of any script (a timer or other
+-event loop callback).
++iterations, at each call from outside of any script (a timer or other
++event loop callback), and when a native function returns, at most every
++10 ms. So a program that waits for input or sleeps in a loop sees the
++request as soon as that call returns.
+ 
+ While nothing but exception breakpoints is set, an attached program runs
+ close to full speed. A line, function or instruction breakpoint, a data
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index ebe8acd..9349b2b 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -1,4 +1,7 @@
+ #include <time.h>
++#ifdef _WIN32
++#include <windows.h>
++#endif
+ #include <math.h>
+ /*#include <sys/socket.h>
+ #include <netinet/in.h>*/
+@@ -2030,13 +2033,13 @@ js_debugger_is_transport_connected(JSRuntime* rt) {
+   return js_debugger_info(rt)->transport_close != NULL;
+ }
+ 
+-/* frames that do not check notice a message from an interrupt poll; the next
+-   opcode check reads it, where the pc is known */
++/* notice a message without waiting for the counters; the next opcode check
++   reads it, where the pc is known */
+ void
+ js_debugger_poll_transport(JSContext* ctx) {
+   JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
+ 
+-  if(!info->transport_close || info->checks || info->is_debugging || info->debugging_ctx == ctx)
++  if(!info->transport_close || info->is_debugging || info->debugging_ctx == ctx)
+     return;
+   /* an error counts as a message: the check that reads it detaches */
+   if(info->should_peek || info->transport_peek(info->transport_udata)) {
+@@ -2045,6 +2048,35 @@ js_debugger_poll_transport(JSContext* ctx) {
+   }
+ }
+ 
++static uint64_t
++js_debugger_time_ms(void) {
++#ifdef _WIN32
++  return GetTickCount64();
++#else
++  struct timespec ts;
++
++#ifdef CLOCK_MONOTONIC_COARSE
++  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
++#else
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++#endif
++  return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++#endif
++}
++
++/* a program that waits in native calls runs too little code to reach the
++   counters: look when one returns, at most every 10 ms */
++void
++js_debugger_poll_native(JSContext* ctx) {
++  JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
++  uint64_t now = js_debugger_time_ms();
++
++  if(now - info->native_poll_ms >= 10) {
++    info->native_poll_ms = now;
++    js_debugger_poll_transport(ctx);
++  }
++}
++
+ void
+ js_debugger_cooperate(JSContext* ctx) {
+   js_debugger_info(JS_GetRuntime(ctx))->should_peek = 1;
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index cbb3730..86ec09e 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -40,6 +40,7 @@ typedef struct JSDebuggerInfo {
+   int attempted_wait;
+   int peek_ticks;
+   int should_peek;
++  uint64_t native_poll_ms; /* last look for a message after a native call */
+   char* message_buffer;
+   int message_buffer_length;
+   int is_debugging;
+@@ -112,6 +113,7 @@ void js_debugger_exception(JSContext* ctx, JSValueConst exception);
+ void js_debugger_exception_stop(JSContext* ctx, JSValueConst exception);
+ void js_debugger_poll_signal(JSContext* ctx);
+ void js_debugger_poll_transport(JSContext* ctx);
++void js_debugger_poll_native(JSContext* ctx);
+ void js_debugger_keep_source(JSContext* ctx, const char* filename, const char* input, size_t input_len);
+ void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
+ void js_debugger_free_sources(JSRuntime* rt, JSDebuggerInfo* info);
+diff --git a/quickjs.c b/quickjs.c
+index 24c749f..2252378 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -17757,6 +17757,10 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
+     }
+ 
+     rt->current_stack_frame = sf->prev_frame;
++#ifdef QUICKJS_DEBUGGER
++    if (unlikely(rt->debugger_info.transport_close))
++        js_debugger_poll_native(ctx);
++#endif
+     return ret_val;
+ }
+ 

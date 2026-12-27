@@ -98,8 +98,10 @@ therefore always 9 bytes. Example:
 The engine never sends anything unsolicited except events (@pxref{Events}).
 A client that wants to interrupt a running program sends the @code{pause}
 request. The engine looks for messages every few thousand calls and loop
-iterations, and at each call from outside of any script (a timer or other
-event loop callback).
+iterations, at each call from outside of any script (a timer or other
+event loop callback), and when a native function returns, at most every
+10 ms. So a program that waits for input or sleeps in a loop sees the
+request as soon as that call returns.
 
 While nothing but exception breakpoints is set, an attached program runs
 close to full speed. A line, function or instruction breakpoint, a data
