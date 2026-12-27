@@ -374,7 +374,9 @@ expensive). References below @code{stackDepth<<2} denote these scopes.
 @item variables
 Args @code{@{variablesReference,filter?,start?,count?@}}. Answer: array of
 @code{@{name,value,type,variablesReference,indexedVariables?@}}. @code{type}
-is @code{string integer float boolean null undefined object}. An object has a
+is @code{string integer float bigint symbol boolean null undefined object}. A
+bigint's @code{value} ends in @code{n}, a symbol's is
+@code{Symbol(description)}. An object has a
 @code{variablesReference} greater than 0 that can be expanded; arrays carry
 @code{indexedVariables} and the value @code{Array (n)}. An @code{ArrayBuffer}, @code{SharedArrayBuffer}, typed array or @code{DataView} also has a
 @code{memoryReference} (equal to its @code{variablesReference}). Only the filter

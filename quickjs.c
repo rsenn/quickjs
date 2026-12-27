@@ -62051,20 +62051,9 @@ js_debugger_local_variables(JSContext* ctx, int stack_index) {
   JSStackFrame* sf;
   int cur_index = 0;
 
+  /* a function that mentions this has a local of that name, a frame that
+     does not has no this to report */
   for(sf = ctx->rt->current_stack_frame; sf != NULL; sf = sf->prev_frame) {
-    // this val is one frame up
-    if(cur_index == stack_index - 1) {
-      JSObject* f = JS_VALUE_GET_OBJ(sf->cur_func);
-      if(f && js_class_has_bytecode(f->class_id)) {
-        JSFunctionBytecode* b = f->u.func.function_bytecode;
-
-        JSValue this_obj = sf->var_buf[b->var_count];
-        // only provide a this if it is not the global object.
-        if(JS_VALUE_GET_OBJ(this_obj) != JS_VALUE_GET_OBJ(ctx->global_obj))
-          JS_SetPropertyStr(ctx, ret, "this", JS_DupValue(ctx, this_obj));
-      }
-    }
-
     if(cur_index < stack_index) {
       cur_index++;
       continue;
@@ -62343,7 +62332,7 @@ js_debugger_evaluate(JSContext* ctx, int stack_index, JSValue expression) {
     size_t len;
     const char* str = JS_ToCStringLen(ctx, &len, expression);
     JSValue ret = js_debugger_eval(ctx,
-                                   sf->var_buf[b->var_count],
+                                   JS_UNDEFINED, /* this is looked up by name */
                                    sf,
                                    str,
                                    len,

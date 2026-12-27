@@ -1,0 +1,137 @@
+diff --git a/doc/debugger.texi b/doc/debugger.texi
+index 57af31f..a1721e0 100644
+--- a/doc/debugger.texi
++++ b/doc/debugger.texi
+@@ -374,7 +374,9 @@ expensive). References below @code{stackDepth<<2} denote these scopes.
+ @item variables
+ Args @code{@{variablesReference,filter?,start?,count?@}}. Answer: array of
+ @code{@{name,value,type,variablesReference,indexedVariables?@}}. @code{type}
+-is @code{string integer float boolean null undefined object}. An object has a
++is @code{string integer float bigint symbol boolean null undefined object}. A
++bigint's @code{value} ends in @code{n}, a symbol's is
++@code{Symbol(description)}. An object has a
+ @code{variablesReference} greater than 0 that can be expanded; arrays carry
+ @code{indexedVariables} and the value @code{Array (n)}. An @code{ArrayBuffer}, @code{SharedArrayBuffer}, typed array or @code{DataView} also has a
+ @code{memoryReference} (equal to its @code{variablesReference}). Only the filter
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 5ed55ed..b729bbc 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -155,7 +155,7 @@ js_get_scopes(JSContext* ctx, int frame) {
+ static inline JS_BOOL
+ JS_IsInteger(JSValueConst v) {
+   int tag = JS_VALUE_GET_TAG(v);
+-  return tag == JS_TAG_INT || tag == JS_TAG_BIG_INT;
++  return tag == JS_TAG_INT;
+ }
+ 
+ static void
+@@ -165,6 +165,10 @@ js_debugger_get_variable_type(JSContext* ctx, struct DebuggerSuspendedState* sta
+   uint32_t reference = 0;
+   if(JS_IsString(var_val))
+     JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "string"));
++  else if(JS_IsBigInt(ctx, var_val))
++    JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "bigint"));
++  else if(JS_IsSymbol(var_val))
++    JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "symbol"));
+   else if(JS_IsInteger(var_val))
+     JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "integer"));
+   else if(JS_IsNumber(var_val))
+@@ -196,6 +200,49 @@ js_debugger_get_variable_type(JSContext* ctx, struct DebuggerSuspendedState* sta
+     JS_SetPropertyStr(ctx, var, "memoryReference", JS_NewInt32(ctx, reference));
+ }
+ 
++/* val as text, with a bigint and a symbol marked as such
++
++     10n            "10n"
++     Symbol('tag')  "Symbol(tag)"
++
++   no debuggee code runs for these two, unlike a patched toString() */
++static JSValue
++js_debugger_to_string(JSContext* ctx, JSValueConst val) {
++  JSValue ret;
++  const char *str, *format;
++  char* buf;
++  size_t size;
++
++  if(JS_IsSymbol(val)) {
++    JSAtom atom = JS_ValueToAtom(ctx, val);
++
++    str = JS_AtomToCString(ctx, atom);
++    JS_FreeAtom(ctx, atom);
++    format = "Symbol(%s)";
++  } else if(JS_IsBigInt(ctx, val)) {
++    str = JS_ToCString(ctx, val);
++    format = "%sn";
++  } else {
++    return JS_ToString(ctx, val);
++  }
++
++  if(!str)
++    return JS_EXCEPTION;
++
++  size = strlen(str) + sizeof("Symbol()");
++
++  if((buf = js_malloc(ctx, size))) {
++    snprintf(buf, size, format, str);
++    ret = JS_NewString(ctx, buf);
++    js_free(ctx, buf);
++  } else {
++    ret = JS_EXCEPTION;
++  }
++
++  JS_FreeCString(ctx, str);
++  return ret;
++}
++
+ static void
+ js_debugger_get_value(JSContext* ctx, JSValue var_val, JSValue var, const char* value_property) {
+   // do not toString on Arrays, since that makes a giant string of all the elements.
+@@ -210,9 +257,9 @@ js_debugger_get_value(JSContext* ctx, JSValue var_val, JSValue var, const char*
+     JS_SetPropertyStr(ctx, var, value_property, JS_NewString(ctx, lenBuf));
+     JS_SetPropertyStr(ctx, var, "indexedVariables", JS_NewInt32(ctx, len));
+   } else {
+-    JSValue v = JS_ToString(ctx, var_val);
++    JSValue v = js_debugger_to_string(ctx, var_val);
+     if(JS_IsException(v)) {
+-      JS_GetException(ctx);
++      JS_FreeValue(ctx, JS_GetException(ctx));
+       v = JS_UNDEFINED;
+     }
+     JS_SetPropertyStr(ctx, var, value_property, v);
+diff --git a/quickjs.c b/quickjs.c
+index c3b1f8d..cf58bfe 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -62051,20 +62051,9 @@ js_debugger_local_variables(JSContext* ctx, int stack_index) {
+   JSStackFrame* sf;
+   int cur_index = 0;
+ 
++  /* a function that mentions this has a local of that name, a frame that
++     does not has no this to report */
+   for(sf = ctx->rt->current_stack_frame; sf != NULL; sf = sf->prev_frame) {
+-    // this val is one frame up
+-    if(cur_index == stack_index - 1) {
+-      JSObject* f = JS_VALUE_GET_OBJ(sf->cur_func);
+-      if(f && js_class_has_bytecode(f->class_id)) {
+-        JSFunctionBytecode* b = f->u.func.function_bytecode;
+-
+-        JSValue this_obj = sf->var_buf[b->var_count];
+-        // only provide a this if it is not the global object.
+-        if(JS_VALUE_GET_OBJ(this_obj) != JS_VALUE_GET_OBJ(ctx->global_obj))
+-          JS_SetPropertyStr(ctx, ret, "this", JS_DupValue(ctx, this_obj));
+-      }
+-    }
+-
+     if(cur_index < stack_index) {
+       cur_index++;
+       continue;
+@@ -62343,7 +62332,7 @@ js_debugger_evaluate(JSContext* ctx, int stack_index, JSValue expression) {
+     size_t len;
+     const char* str = JS_ToCStringLen(ctx, &len, expression);
+     JSValue ret = js_debugger_eval(ctx,
+-                                   sf->var_buf[b->var_count],
++                                   JS_UNDEFINED, /* this is looked up by name */
+                                    sf,
+                                    str,
+                                    len,

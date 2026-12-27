@@ -155,7 +155,7 @@ js_get_scopes(JSContext* ctx, int frame) {
 static inline JS_BOOL
 JS_IsInteger(JSValueConst v) {
   int tag = JS_VALUE_GET_TAG(v);
-  return tag == JS_TAG_INT || tag == JS_TAG_BIG_INT;
+  return tag == JS_TAG_INT;
 }
 
 static void
@@ -165,6 +165,10 @@ js_debugger_get_variable_type(JSContext* ctx, struct DebuggerSuspendedState* sta
   uint32_t reference = 0;
   if(JS_IsString(var_val))
     JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "string"));
+  else if(JS_IsBigInt(ctx, var_val))
+    JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "bigint"));
+  else if(JS_IsSymbol(var_val))
+    JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "symbol"));
   else if(JS_IsInteger(var_val))
     JS_SetPropertyStr(ctx, var, "type", JS_NewString(ctx, "integer"));
   else if(JS_IsNumber(var_val))
@@ -196,6 +200,49 @@ js_debugger_get_variable_type(JSContext* ctx, struct DebuggerSuspendedState* sta
     JS_SetPropertyStr(ctx, var, "memoryReference", JS_NewInt32(ctx, reference));
 }
 
+/* val as text, with a bigint and a symbol marked as such
+
+     10n            "10n"
+     Symbol('tag')  "Symbol(tag)"
+
+   no debuggee code runs for these two, unlike a patched toString() */
+static JSValue
+js_debugger_to_string(JSContext* ctx, JSValueConst val) {
+  JSValue ret;
+  const char *str, *format;
+  char* buf;
+  size_t size;
+
+  if(JS_IsSymbol(val)) {
+    JSAtom atom = JS_ValueToAtom(ctx, val);
+
+    str = JS_AtomToCString(ctx, atom);
+    JS_FreeAtom(ctx, atom);
+    format = "Symbol(%s)";
+  } else if(JS_IsBigInt(ctx, val)) {
+    str = JS_ToCString(ctx, val);
+    format = "%sn";
+  } else {
+    return JS_ToString(ctx, val);
+  }
+
+  if(!str)
+    return JS_EXCEPTION;
+
+  size = strlen(str) + sizeof("Symbol()");
+
+  if((buf = js_malloc(ctx, size))) {
+    snprintf(buf, size, format, str);
+    ret = JS_NewString(ctx, buf);
+    js_free(ctx, buf);
+  } else {
+    ret = JS_EXCEPTION;
+  }
+
+  JS_FreeCString(ctx, str);
+  return ret;
+}
+
 static void
 js_debugger_get_value(JSContext* ctx, JSValue var_val, JSValue var, const char* value_property) {
   // do not toString on Arrays, since that makes a giant string of all the elements.
@@ -210,9 +257,9 @@ js_debugger_get_value(JSContext* ctx, JSValue var_val, JSValue var, const char* 
     JS_SetPropertyStr(ctx, var, value_property, JS_NewString(ctx, lenBuf));
     JS_SetPropertyStr(ctx, var, "indexedVariables", JS_NewInt32(ctx, len));
   } else {
-    JSValue v = JS_ToString(ctx, var_val);
+    JSValue v = js_debugger_to_string(ctx, var_val);
     if(JS_IsException(v)) {
-      JS_GetException(ctx);
+      JS_FreeValue(ctx, JS_GetException(ctx));
       v = JS_UNDEFINED;
     }
     JS_SetPropertyStr(ctx, var, value_property, v);
