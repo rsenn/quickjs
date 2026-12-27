@@ -7894,6 +7894,11 @@ static no_inline __exception int __js_poll_interrupts(JSContext *ctx)
     ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
 #ifdef QUICKJS_DEBUGGER
     js_debugger_poll_signal(ctx);
+    if (unlikely(rt->debugger_info.transport_close)) {
+        /* frames without checks see a message only here: look more often */
+        ctx->interrupt_counter = JS_INTERRUPT_COUNTER_INIT / 10;
+        js_debugger_poll_transport(ctx);
+    }
 #endif
     if (rt->interrupt_handler) {
         if (rt->interrupt_handler(rt, rt->interrupt_opaque)) {
@@ -17809,6 +17814,62 @@ typedef enum {
 #pragma GCC diagnostic ignored "-Wunused-label"
 #endif
 
+#if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
+/* the interpreter jumps through one writable table, so that frames already
+   running start or stop checking before every opcode when it is rewritten.
+   it is shared by all runtimes: with users, those without checks only pay the
+   stub */
+static struct {
+    const void **live;            /* the table jumped through */
+    const void * const *plain;    /* the opcode handlers */
+    const void *stub;             /* the debugger's check */
+    int users;                    /* runtimes that need checks */
+    int ready;
+    char lock;
+} js_dispatch;
+
+static void js_dispatch_lock(void)
+{
+    while (__atomic_test_and_set(&js_dispatch.lock, __ATOMIC_ACQUIRE))
+        continue;
+}
+
+static void js_dispatch_unlock(void)
+{
+    __atomic_clear(&js_dispatch.lock, __ATOMIC_RELEASE);
+}
+
+static void js_dispatch_fill(void)
+{
+    int i;
+    for(i = 0; i < 256; i++)
+        js_dispatch.live[i] = js_dispatch.users ? js_dispatch.stub : js_dispatch.plain[i];
+}
+
+static no_inline void js_dispatch_init(const void **live, const void * const *plain,
+                                       const void *stub)
+{
+    js_dispatch_lock();
+    if (!js_dispatch.ready) {
+        js_dispatch.live = live;
+        js_dispatch.plain = plain;
+        js_dispatch.stub = stub;
+        js_dispatch_fill();
+        __atomic_store_n(&js_dispatch.ready, 1, __ATOMIC_RELEASE);
+    }
+    js_dispatch_unlock();
+}
+
+static void js_dispatch_use(int delta)
+{
+    js_dispatch_lock();
+    js_dispatch.users += delta;
+    if (js_dispatch.ready)
+        js_dispatch_fill();
+    js_dispatch_unlock();
+}
+#endif
+
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
@@ -17836,7 +17897,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #ifdef QUICKJS_DEBUGGER
 #define CASE(op) \
     case op: \
-        if (caller_ctx->rt->debugger_info.transport_close) \
+        if (caller_ctx->rt->debugger_info.checks) \
             js_debugger_check(ctx, pc); \
         FORCED_RETURN_CHECK \
         stub_##op
@@ -17857,13 +17918,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         [ OP_COUNT ... 255 ] = &&case_default
     };
 #ifdef QUICKJS_DEBUGGER
-    /* every opcode goes through one check stub, then on to dispatch_table */
-    static const void * const debugger_dispatch_table[256] = {
-        [ 0 ... 255 ] = &&case_debugger
-    };
-#endif /* QUICKJS_DEBUGGER */
-#ifdef QUICKJS_DEBUGGER
-#define SWITCH(pc)      goto *active_dispatch_table[opcode = *pc++];
+    /* dispatch_table, or the check stub in every entry (see js_dispatch) */
+    static const void *live_dispatch_table[256];
+#define SWITCH(pc)      goto *live_dispatch_table[opcode = *pc++];
 #else
 #define SWITCH(pc)      goto *dispatch_table[opcode = *pc++];
 #endif
@@ -17874,11 +17931,22 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 #endif
 #define DEFAULT         case_default
 #define BREAK           SWITCH(pc)
-
-#ifdef QUICKJS_DEBUGGER
-    const void * const *active_dispatch_table =
-        caller_ctx->rt->debugger_info.transport_close ? debugger_dispatch_table : dispatch_table;
 #endif
+
+#if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
+    if (unlikely(!__atomic_load_n(&js_dispatch.ready, __ATOMIC_ACQUIRE)))
+        js_dispatch_init(live_dispatch_table, dispatch_table, &&case_debugger);
+#endif
+#ifdef QUICKJS_DEBUGGER
+/* a call from outside of any script (event loop) looks for debugger messages:
+   such programs may poll interrupts too rarely */
+#define DEBUGGER_ENTER_FRAME() \
+    do { \
+        if (unlikely(!sf->prev_frame && rt->debugger_info.transport_close)) \
+            js_debugger_poll_transport(caller_ctx); \
+    } while (0)
+#else
+#define DEBUGGER_ENTER_FRAME() ((void)0)
 #endif
 
     if (js_poll_interrupts(caller_ctx))
@@ -17901,6 +17969,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             pc = sf->cur_pc;
             sf->prev_frame = rt->current_stack_frame;
             rt->current_stack_frame = sf;
+            DEBUGGER_ENTER_FRAME();
             if (s->throw_flag)
                 goto exception;
             else
@@ -17965,31 +18034,20 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     pc = b->byte_code_buf;
     sf->prev_frame = rt->current_stack_frame;
     rt->current_stack_frame = sf;
+    DEBUGGER_ENTER_FRAME();
     ctx = b->realm; /* set the current realm */
-
-    /* the debugger can attach while this frame runs: at an interrupt poll of its own, or in a callee */
-#if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
-#define SELECT_DISPATCH_TABLE() (active_dispatch_table = caller_ctx->rt->debugger_info.transport_close ? debugger_dispatch_table : dispatch_table)
-#else
-#define SELECT_DISPATCH_TABLE() ((void)0)
-#endif
-#define POLL_INTERRUPTS() \
-    do { \
-        if (unlikely(--ctx->interrupt_counter <= 0)) { \
-            if (__js_poll_interrupts(ctx)) \
-                goto exception; \
-            SELECT_DISPATCH_TABLE(); \
-        } \
-    } while (0)
 
  restart:
 #if defined(QUICKJS_DEBUGGER) && DIRECT_DISPATCH
-    /* entered only by goto from debugger_dispatch_table. the check must not sit
-       in front of the case labels: stacked labels would fall into it */
+    /* entered only through live_dispatch_table. the check must not sit in front
+       of the case labels: stacked labels would fall into it */
     if (0) {
     case_debugger:
-        js_debugger_check(ctx, pc);
-        FORCED_RETURN_CHECK
+        /* another runtime may be the one that needs the checks */
+        if (likely(rt->debugger_info.checks)) {
+            js_debugger_check(ctx, pc);
+            FORCED_RETURN_CHECK
+        }
         goto *dispatch_table[opcode];
     }
 #endif
@@ -18001,14 +18059,11 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
            the first opcode, as with the per-opcode checks) */
 #ifdef QUICKJS_DEBUGGER
         sf->cur_pc = pc + 1;
-        /* without a transport only the first call has work to do: the
-           connect or listen asked for by the environment */
-        if (unlikely(rt->debugger_info.transport_close || !rt->debugger_info.attempted_wait))
+        /* without anything to check for only the first call has work to do:
+           the connect or listen asked for by the environment */
+        if (unlikely(rt->debugger_info.checks || !rt->debugger_info.attempted_wait))
             js_debugger_check(ctx, NULL);
         FORCED_RETURN_CHECK
-        /* that check may be the one that connected: without this, the outermost function would run on the table
-           chosen before, and no breakpoint in it would stop */
-        SELECT_DISPATCH_TABLE();
 #endif
 
         SWITCH(pc) {
@@ -18328,7 +18383,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                SELECT_DISPATCH_TABLE();
                 if (opcode == OP_tail_call)
                     goto done;
                 for(i = -1; i < call_argc; i++)
@@ -18348,7 +18402,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                                      call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                SELECT_DISPATCH_TABLE();
                 for(i = -2; i < call_argc; i++)
                     JS_FreeValue(ctx, call_argv[i]);
                 sp -= call_argc + 2;
@@ -18366,7 +18419,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                SELECT_DISPATCH_TABLE();
                 if (opcode == OP_tail_call_method)
                     goto done;
                 for(i = -2; i < call_argc; i++)
@@ -18395,7 +18447,6 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 ret_val = js_function_apply(ctx, sp[-3], 2, (JSValueConst *)&sp[-2], magic);
                 if (unlikely(JS_IsException(ret_val)))
                     goto exception;
-                SELECT_DISPATCH_TABLE();
                 JS_FreeValue(ctx, sp[-3]);
                 JS_FreeValue(ctx, sp[-2]);
                 JS_FreeValue(ctx, sp[-1]);
@@ -18961,16 +19012,19 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
         CASE(OP_goto):
             pc += (int32_t)get_u32(pc);
-            POLL_INTERRUPTS();
+            if (unlikely(js_poll_interrupts(ctx)))
+                goto exception;
             BREAK;
 #if SHORT_OPCODES
         CASE(OP_goto16):
             pc += (int16_t)get_u16(pc);
-            POLL_INTERRUPTS();
+            if (unlikely(js_poll_interrupts(ctx)))
+                goto exception;
             BREAK;
         CASE(OP_goto8):
             pc += (int8_t)pc[0];
-            POLL_INTERRUPTS();
+            if (unlikely(js_poll_interrupts(ctx)))
+                goto exception;
             BREAK;
 #endif
         CASE(OP_if_true):
@@ -18989,7 +19043,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                POLL_INTERRUPTS();
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
             }
             BREAK;
         CASE(OP_if_false):
@@ -19009,7 +19064,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (!res) {
                     pc += (int32_t)get_u32(pc - 4) - 4;
                 }
-                POLL_INTERRUPTS();
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
             }
             BREAK;
 #if SHORT_OPCODES
@@ -19029,7 +19085,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                POLL_INTERRUPTS();
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
             }
             BREAK;
         CASE(OP_if_false8):
@@ -19048,7 +19105,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 if (!res) {
                     pc += (int8_t)pc[-1] - 1;
                 }
-                POLL_INTERRUPTS();
+                if (unlikely(js_poll_interrupts(ctx)))
+                    goto exception;
             }
             BREAK;
 #endif
@@ -61386,6 +61444,32 @@ js_debugger_unwind(JSContext* ctx, JSStackFrame* sf, JSValue* sp, JSValue* stack
   rt->debugger_info.exception_pending = 0;
   sf->cur_pc = pc;
   js_debugger_exception_stop(ctx, rt->current_exception);
+}
+
+/* check before every opcode only while something can stop the program or a
+   message waits to be read */
+void
+js_debugger_update_checks(JSRuntime* rt) {
+  JSDebuggerInfo* info = &rt->debugger_info;
+  int stops = info->has_stop_points || info->watch_count;
+  int checks;
+
+  /* 'continue' only has to get past a stop point of the current statement */
+  if(info->stepping == JS_DEBUGGER_STEP_CONTINUE && !stops && !info->step_target_frame)
+    info->stepping = 0;
+
+  checks = info->transport_close && (stops || info->stepping || info->step_target_frame || info->return_frame || info->should_peek);
+  if(checks == info->checks)
+    return;
+  info->checks = checks;
+
+  /* what the last check saw is no longer the previous opcode */
+  info->last_check_frame = NULL;
+  info->insn_frame = NULL;
+
+#if DIRECT_DISPATCH
+  js_dispatch_use(checks ? 1 : -1);
+#endif
 }
 
 JSDebuggerInfo*

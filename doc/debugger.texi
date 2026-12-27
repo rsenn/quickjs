@@ -75,12 +75,11 @@ set. A process attached late by signal keeps source only when this variable
 was set at startup.
 @end table
 
-@subsection Limits of a late attach
+@subsection Functions already running at a late attach
 
-Functions that are already running when the client attaches use the normal
-(non-debug) opcode dispatch. Breakpoints and steps in those frames do not
-work, so a breakpoint in the top level code of a script that is already
-running never fires. Functions entered after the attach are fully debuggable.
+Breakpoints, data watches and steps also work in the functions that are
+already running when the client attaches, including the top level code of a
+script.
 
 @chapter Transport and framing
 
@@ -97,10 +96,16 @@ therefore always 9 bytes. Example:
 @end example
 
 The engine never sends anything unsolicited except events (@pxref{Events}).
-While the program runs the engine does not read from the socket; messages
-are processed only while it is stopped. A client that wants to interrupt a
-running program sends the @code{pause} request, which is read at the next
-check point (the engine polls the socket between opcodes).
+A client that wants to interrupt a running program sends the @code{pause}
+request. The engine looks for messages every few thousand calls and loop
+iterations, and at each call from outside of any script (a timer or other
+event loop callback).
+
+While nothing but exception breakpoints is set, an attached program runs
+close to full speed. A line, function or instruction breakpoint, a data
+watch or a step in progress makes the whole program, not only the file
+concerned, check before every opcode. It then looks for messages between
+opcodes and runs many times slower.
 
 @chapter Message types
 

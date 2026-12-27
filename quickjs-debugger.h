@@ -99,6 +99,10 @@ typedef struct JSDebuggerInfo {
   void* return_frame;
   JSValue return_value;
   int can_return; /* stopped in a check of the interpreter, not on an exception */
+  /* line, function or instruction breakpoints are set */
+  int has_stop_points;
+  /* the interpreter checks before every opcode (see js_debugger_update_checks) */
+  int checks;
 } JSDebuggerInfo;
 
 void js_debugger_new_context(JSContext* ctx);
@@ -107,6 +111,7 @@ void js_debugger_check(JSContext* ctx, const uint8_t* pc);
 void js_debugger_exception(JSContext* ctx, JSValueConst exception);
 void js_debugger_exception_stop(JSContext* ctx, JSValueConst exception);
 void js_debugger_poll_signal(JSContext* ctx);
+void js_debugger_poll_transport(JSContext* ctx);
 void js_debugger_keep_source(JSContext* ctx, const char* filename, const char* input, size_t input_len);
 void js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info);
 void js_debugger_free_sources(JSRuntime* rt, JSDebuggerInfo* info);
@@ -129,6 +134,7 @@ void js_debugger_cooperate(JSContext* ctx);
 // these functions all require access to quickjs internal structures.
 
 JSDebuggerInfo* js_debugger_info(JSRuntime* rt);
+void js_debugger_update_checks(JSRuntime* rt);
 
 // this may be able to be done with an Error backtrace,
 // but would be clunky and require stack string parsing.

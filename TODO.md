@@ -40,8 +40,7 @@ debugger.
   index); one non-reproducible `dap-features` failure in a full `test/run.sh` run (suspected port collision of
   adapter processes, `20000+pid%40000`); the installed qjsm links an older libquickjs.so, tests need
   `LD_LIBRARY_PATH=~/Sources/quickjs/build/x86_64-linux-gnu`.
-- [ ] Unverified: data watches and instruction breakpoints after a late SIGUSR1 attach (running frames keep
-  the non-debug dispatch), `disassemble` of generator/async/class constructor functions and of module
+- [ ] Unverified: `disassemble` of generator/async/class constructor functions and of module
   top level code, a watch on a property of a `Proxy`-wrapped or frozen object, performance with many
   watches.
 
@@ -57,7 +56,9 @@ Mark an item `[~]` when picking it up and delete it when its patch is committed.
 
 ## debugger: speed while attached, and leftovers
 
-- [ ] not approved yet: keep frames on the normal table while attached until a
-  breakpoint, step or watch needs checks
+- [ ] add a regression test to qjs-debugger/test: `pause` while attached with nothing set (tight loop and
+  timer callbacks), then add and remove a breakpoint while the program runs
+- [ ] a worker that connects through `QUICKJS_DEBUG_ADDRESS` after the listener is gone aborts on the `!ret`
+  assertion in `js_debugger_connect()` (`quickjs-debugger-transport-unix.c`)
 - [ ] `insn_repeat` in `js_debugger_check()` was there for stacked labels; check
   whether it now hides a repeated instruction breakpoint on a self-jump

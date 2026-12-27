@@ -1148,6 +1148,36 @@ js_debugger_file_breakpoints(JSContext* ctx, const char* path) {
 }
 
 static int
+js_debugger_has_entries(JSContext* ctx, JSValueConst list) {
+  return js_get_property_as_uint32(ctx, list, "length") > 0;
+}
+
+/* note whether any breakpoint is set: clients send empty lists to clear */
+static void
+js_debugger_count_stop_points(JSDebuggerInfo* info) {
+  JSContext* ctx = info->debugging_ctx;
+  JSPropertyEnum* tab = NULL;
+  uint32_t i, n = 0;
+  int found;
+
+  found = info->has_function_breakpoints && js_debugger_has_entries(ctx, info->function_breakpoints);
+  if(info->has_instruction_breakpoints && js_debugger_has_entries(ctx, info->instruction_breakpoints))
+    found = 1;
+
+  if(!found && !JS_GetOwnPropertyNames(ctx, &tab, &n, info->breakpoints, JS_GPN_STRING_MASK)) {
+    for(i = 0; !found && i < n; i++) {
+      JSValue path_data = JS_GetProperty(ctx, info->breakpoints, tab[i].atom);
+      JSValue list = JS_GetPropertyStr(ctx, path_data, "breakpoints");
+      found = JS_IsObject(list) && js_debugger_has_entries(ctx, list);
+      JS_FreeValue(ctx, list);
+      JS_FreeValue(ctx, path_data);
+    }
+    js_free_prop_enum(ctx, tab, n);
+  }
+  info->has_stop_points = found;
+}
+
+static int
 js_process_debugger_messages(JSDebuggerInfo* info, const uint8_t* cur_pc) {
   // continue processing messages until the continue message is received.
   JSContext* ctx = info->ctx;
@@ -1253,6 +1283,8 @@ js_process_debugger_messages(JSDebuggerInfo* info, const uint8_t* cur_pc) {
 
 done:
   js_debugger_watch_resume(info, ctx);
+  js_debugger_count_stop_points(info);
+  js_debugger_update_checks(JS_GetRuntime(ctx));
   JS_FreeValue(ctx, state.variable_references);
   JS_FreeValue(ctx, state.variable_pointers);
   return ret;
@@ -1386,7 +1418,7 @@ js_debugger_poll_signal(JSContext* ctx) {
   js_debugger_wait_connection(ctx, address);
   info->is_debugging = 0;
   info->ctx = NULL;
-  /* from now on the per-opcode checks of newly entered functions are active */
+  /* the environment is not to be asked again */
   info->attempted_connect = info->attempted_wait = 1;
 }
 #else
@@ -1911,6 +1943,7 @@ done:
   info->can_return = 0;
   info->is_debugging = 0;
   info->ctx = NULL;
+  js_debugger_update_checks(JS_GetRuntime(ctx));
 }
 
 /* at runtime teardown only: attaching must keep what was collected before */
@@ -1962,6 +1995,8 @@ js_debugger_free(JSRuntime* rt, JSDebuggerInfo* info) {
 
   JS_FreeContext(info->debugging_ctx);
   info->debugging_ctx = NULL;
+  info->has_stop_points = 0;
+  js_debugger_update_checks(rt);
 }
 
 void
@@ -1993,6 +2028,21 @@ js_debugger_attach(JSContext* ctx, size_t (*transport_read)(void* udata, char* b
 int
 js_debugger_is_transport_connected(JSRuntime* rt) {
   return js_debugger_info(rt)->transport_close != NULL;
+}
+
+/* frames that do not check notice a message from an interrupt poll; the next
+   opcode check reads it, where the pc is known */
+void
+js_debugger_poll_transport(JSContext* ctx) {
+  JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
+
+  if(!info->transport_close || info->checks || info->is_debugging || info->debugging_ctx == ctx)
+    return;
+  /* an error counts as a message: the check that reads it detaches */
+  if(info->should_peek || info->transport_peek(info->transport_udata)) {
+    info->should_peek = 1;
+    js_debugger_update_checks(JS_GetRuntime(ctx));
+  }
 }
 
 void
