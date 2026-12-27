@@ -674,20 +674,27 @@ function test_number_literals()
     assert_throws(SyntaxError, () => eval('0.a'));
 }
 
-/* compiling must stay linear in the number of functions with a block */
+/* compiling must stay linear in the number of blocks */
 function test_compile_time()
 {
-    function compile_ms(n) {
-        const src = "function f(p) { for (let i = 0; i < p; i++) {} }\n".repeat(n);
+    function compile_ms(src, count) {
         const t = Date.now();
-        for (let i = 0; i < 10; i++)
+        for (let i = 0; i < count; i++)
             new Function(src);
         return Date.now() - t;
     }
-    const small = compile_ms(1000);
-    const big = compile_ms(4000);
-    /* 4 times the source: far below 16 times the time */
-    assert(big < 10 * small + 100, true, `${small} ms, ${big} ms`);
+    function check(make, n, count) {
+        const small = compile_ms(make(n), count);
+        const big = compile_ms(make(4 * n), count);
+        /* 4 times the source: far below 16 times the time */
+        assert(big < 10 * small + 100, true, `${small} ms, ${big} ms`);
+    }
+    /* sibling functions */
+    check(n => "function f(p) { for (let i = 0; i < p; i++) {} }\n".repeat(n),
+          1000, 10);
+    /* nested scopes: an else-if chain */
+    check(n => "function f(x) {" + "if (x) { let a;\n } else ".repeat(n) + "{} }",
+          400, 50);
 }
 
 test_op1();

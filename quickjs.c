@@ -36182,6 +36182,20 @@ static void js_debugger_source_pos(JSFunctionDef *fd, uint32_t source_pos,
     *col = col_num + 1;
 }
 
+/* a source position and where its line and column go */
+typedef struct {
+    uint32_t pos;
+    uint32_t *line, *col;
+} JSDebuggerPos;
+
+static int js_debugger_pos_cmp(const void *a, const void *b, void *opaque)
+{
+    uint32_t pa = ((const JSDebuggerPos *)a)->pos;
+    uint32_t pb = ((const JSDebuggerPos *)b)->pos;
+
+    return (pa > pb) - (pa < pb);
+}
+
 /* keep the source ranges of the scopes, for eval in a stopped frame: only
    there if a block has variables of its own. Without them (and for a failed
    allocation) eval falls back to the chain of the last variable */
@@ -36189,7 +36203,8 @@ static void js_debugger_record_scopes(JSContext *ctx, JSFunctionBytecode *b,
                                       JSFunctionDef *fd)
 {
     JSDebuggerScope *sc;
-    int i;
+    JSDebuggerPos *pos;
+    int i, n;
 
     for (i = 0; i < fd->var_count; i++) {
         if (fd->vars[i].scope_level > fd->body_scope)
@@ -36198,17 +36213,24 @@ static void js_debugger_record_scopes(JSContext *ctx, JSFunctionBytecode *b,
     if (i == fd->var_count)
         return;
     sc = js_malloc_rt(ctx->rt, sizeof(*sc) * fd->scope_count);
-    if (!sc)
+    pos = js_malloc_rt(ctx->rt, sizeof(*pos) * 2 * fd->scope_count);
+    if (!sc || !pos) {
+        js_free_rt(ctx->rt, sc);
+        js_free_rt(ctx->rt, pos);
         return;
-    /* scope 0 has no source range, and js_debugger_scope_at() skips it:
-       converting its zero position would rewind the line cache to the start
-       of the file for every function */
+    }
+    /* scope 0 has no source range, and js_debugger_scope_at() skips it */
     memset(&sc[0], 0, sizeof(sc[0]));
-    for (i = 1; i < fd->scope_count; i++) {
-        js_debugger_source_pos(fd, fd->scopes[i].start, &sc[i].start_line, &sc[i].start_col);
-        js_debugger_source_pos(fd, fd->scopes[i].end, &sc[i].end_line, &sc[i].end_col);
+    for (i = 1, n = 0; i < fd->scope_count; i++) {
+        pos[n++] = (JSDebuggerPos){ fd->scopes[i].start, &sc[i].start_line, &sc[i].start_col };
+        pos[n++] = (JSDebuggerPos){ fd->scopes[i].end, &sc[i].end_line, &sc[i].end_col };
         sc[i].first = fd->scopes[i].first;
     }
+    /* convert in source order: the line cache is only cheap going forward */
+    rqsort(pos, n, sizeof(*pos), js_debugger_pos_cmp, NULL);
+    for (i = 0; i < n; i++)
+        js_debugger_source_pos(fd, pos[i].pos, pos[i].line, pos[i].col);
+    js_free_rt(ctx->rt, pos);
     b->debugger.scopes = sc;
     b->debugger.scope_count = fd->scope_count;
 }
