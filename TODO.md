@@ -5,15 +5,8 @@
 ## Debugger: remaining DAP feature gaps
 
 Groups 1-4 are done on both sides and documented in `doc/debugger.texi` (engine patches
-`patches/010`-`015`; adapter in `~/Sources/qjs-debugger`). Split of work: **E** = engine side
-(this repo: `quickjs-debugger.c/.h`, `quickjs.c`, new patch in `patches/`), **A** = adapter side
-(qjs-debugger repo; ask the `qjs-debugger` session). Every item needs a test, a section in
-`doc/debugger.texi` and a README line. Engine part first, then adapter, one patch per group. Never
-advertise a capability the adapter does not handle.
-
-Rules: engine messages are additive and old adapters keep working; no new unsolicited events by
-default (the SIGUSR1 attach must keep working); evaluation in a stop check must not re-enter the
-debugger.
+`patches/010`-`015`; adapter in `~/Sources/qjs-debugger`). **E** = engine side, **A** = adapter side.
+The rules for this work are in `CLAUDE.md`.
 
 ### Open from groups 1-3
 
@@ -44,7 +37,6 @@ debugger.
   top level code, a watch on a property of a `Proxy`-wrapped or frozen object, performance with many
   watches.
 
-Mark an item `[~]` when picking it up and delete it when its patch is committed.
 - [ ] quickjs-libc: `js_os_poll` busy-spins when a read handler's fd is in a permanent
   POLLHUP/POLLERR state (deleted pty, closed peer socket): poll() returns ready every
   iteration, read() gives EOF, the JS handler is never unregistered/removed, so

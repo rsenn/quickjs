@@ -24,6 +24,22 @@ The fork keeps its changes as a numbered patch series.
 - commit the patch together with the change it holds
 - docs, logs and `TODO.md` only changes need no patch
 
+## Debugger features
+
+- split of work: the engine side is this repo (`quickjs-debugger.c/.h`, `quickjs.c`, a patch in `patches/`),
+  the adapter side is `~/Sources/qjs-debugger` (ask the `qjs-debugger` session)
+- engine part first, then the adapter; a feature group gets one engine patch
+- every feature needs a test, a section in `doc/debugger.texi` and a README line
+- never advertise a capability the adapter does not handle
+- engine messages are additive, old adapters keep working
+- no new unsolicited events by default, the SIGUSR1 attach must keep working
+- evaluation in a stop check must not re-enter the debugger
+
+## Build changes
+
+Read `docs/build-and-CI.md` (goals and principles) before changing how this repo or a `qjs-*` project is
+built.
+
 ## TODO.md
 
 Mark an item `[~]` when picking it up and delete it when its patch is committed.
