@@ -15,6 +15,8 @@ typedef struct JSDebuggerFunctionInfo {
   uint8_t* breakpoints;
   uint32_t dirty;
   int last_line_num;
+  // of a module function: the offset of its first opcode past the prologue
+  uint32_t body_pc;
 } JSDebuggerFunctionInfo;
 
 typedef struct JSDebuggerLocation {
@@ -169,6 +171,8 @@ JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* c
 
 // checks to see if a breakpoint exists on the current pc.
 // calls back into js_debugger_file_breakpoints.
+// whether the current function is at the prologue of a module
+int js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc);
 int js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc);
 
 JSValue js_debugger_local_variables(JSContext* ctx, int stack_index);

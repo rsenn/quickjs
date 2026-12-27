@@ -1750,7 +1750,8 @@ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
     }
   }
 
-  if(info->transport_close == NULL)
+  /* the prologue of a module is no place to stop at */
+  if(info->transport_close == NULL || js_debugger_in_prologue(ctx, cur_pc))
     goto done;
 
   struct JSDebuggerLocation location;

@@ -30698,6 +30698,26 @@ static int js_create_module_function(JSContext *ctx, JSModuleDef *m)
 
 /* Prepare a module to be executed by resolving all the imported
    variables. */
+#ifdef QUICKJS_DEBUGGER
+/* a module function starts with "if this, set up the hoisted definitions and
+   return": note where the code of the module begins */
+static void js_debugger_find_body(JSFunctionBytecode *b)
+{
+    int pos, prev = OP_invalid;
+
+    for (pos = 0; pos < b->byte_code_len; pos += short_opcode_info(prev).size) {
+        int op = b->byte_code_buf[pos];
+        if (prev == OP_push_this && (op == OP_if_false || op == OP_if_false8)) {
+            const uint8_t *arg = b->byte_code_buf + pos + 1;
+            b->debugger.body_pc = pos + 1 +
+                (op == OP_if_false ? (int32_t)get_u32(arg) : (int8_t)arg[0]);
+            return;
+        }
+        prev = op;
+    }
+}
+#endif
+
 static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
                                    JSModuleDef **pstack_top, int index)
 {
@@ -30869,7 +30889,16 @@ static int js_inner_module_linking(JSContext *ctx, JSModuleDef *m,
         }
 
         /* initialize the global variables */
+#ifdef QUICKJS_DEBUGGER
+        /* linking is no step of the program: nothing to stop at */
+        js_debugger_find_body(JS_VALUE_GET_OBJ(m->func_obj)->u.func.function_bytecode);
+        int was_debugging = ctx->rt->debugger_info.is_debugging;
+        ctx->rt->debugger_info.is_debugging = 1;
+#endif
         ret_val = JS_Call(ctx, m->func_obj, JS_TRUE, 0, NULL);
+#ifdef QUICKJS_DEBUGGER
+        ctx->rt->debugger_info.is_debugging = was_debugging;
+#endif
         if (JS_IsException(ret_val))
             goto fail;
         JS_FreeValue(ctx, ret_val);
@@ -61417,7 +61446,11 @@ js_debugger_current_location(JSContext* ctx, const uint8_t* cur_pc) {
   if(!b || !b->has_debug)
     return location;
 
-  location.line = find_line_num(ctx, b, (cur_pc ? cur_pc : sf->cur_pc) - b->byte_code_buf - 1, NULL);
+  uint32_t offset = (cur_pc ? cur_pc : sf->cur_pc) - b->byte_code_buf - 1;
+  /* the prologue of a module has no source of its own */
+  if(offset < b->debugger.body_pc)
+    offset = b->debugger.body_pc;
+  location.line = find_line_num(ctx, b, offset, NULL);
   location.filename = b->debug.filename;
   // quickjs has no column info.
   location.column = 0;
@@ -61980,6 +62013,20 @@ js_debugger_build_backtrace(JSContext* ctx, const uint8_t* cur_pc) {
 }
 
 int
+js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc) {
+  JSStackFrame* sf = ctx->rt->current_stack_frame;
+  if(!sf || JS_VALUE_GET_TAG(sf->cur_func) != JS_TAG_OBJECT)
+    return 0;
+  JSObject* f = JS_VALUE_GET_OBJ(sf->cur_func);
+  if(!js_class_has_bytecode(f->class_id))
+    return 0;
+  JSFunctionBytecode* b = f->u.func.function_bytecode;
+  if(!b->debugger.body_pc)
+    return 0;
+  return (cur_pc ? cur_pc : sf->cur_pc) - b->byte_code_buf - 1 < (ptrdiff_t)b->debugger.body_pc;
+}
+
+int
 js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc) {
   JSValue path_data = JS_UNDEFINED;
   if(!ctx->rt->current_stack_frame)
@@ -62107,6 +62154,12 @@ js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8
     seg_pc = pc;
     seg_line = new_line_num;
   }
+
+  /* a first statement on the line of the module prologue has no run of its
+     own, and the prologue is never stopped at */
+  if(b->debugger.body_pc && b->debugger.body_pc < (uint32_t)b->byte_code_len && b->debugger.breakpoints[0] &&
+     find_line_num(ctx, b, b->debugger.body_pc, NULL) == find_line_num(ctx, b, 0, NULL))
+    b->debugger.breakpoints[b->debugger.body_pc] = 1;
 
 fail_lines:
   if(lines)
