@@ -1,0 +1,255 @@
+diff --git a/doc/debugger.texi b/doc/debugger.texi
+index 9ad8b7b..0ef4215 100644
+--- a/doc/debugger.texi
++++ b/doc/debugger.texi
+@@ -396,6 +396,13 @@ a stop are valid only until the program resumes.
+ Args @code{@{frameId,expression@}}. Evaluates in the frame. Answer
+ @code{@{result,type,variablesReference@}}. An exception is returned as the
+ result value, not as an error.
++All names in scope at the stop are visible: the locals of the block the
++frame is stopped in and the variables of the enclosing functions, used by
++the function or not. The latter needs a debugger at compile time: attached,
++or asked for by @env{QUICKJS_DEBUG_ADDRESS} or
++@env{QUICKJS_DEBUG_LISTEN_ADDRESS}. Code compiled before a late attach by
++signal, and code loaded as bytecode, has only the variables it uses. Such
++code keeps those variables alive as long as its closures.
+ 
+ @item setVariable
+ Args @code{@{variablesReference,name,value,frameId?@}} where @code{value} is
+diff --git a/quickjs-debugger.c b/quickjs-debugger.c
+index 61b24b7..6dbf0d1 100644
+--- a/quickjs-debugger.c
++++ b/quickjs-debugger.c
+@@ -1715,6 +1715,17 @@ js_debugger_watch_hit(JSDebuggerInfo* info, JSContext* ctx) {
+ 
+ // in thread check request/response of pending commands.
+ // todo: background thread that reads the socket.
++int
++js_debugger_wanted(JSContext* ctx) {
++  JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
++
++  if(info->transport_close)
++    return 1;
++  if(!info->wanted_env)
++    info->wanted_env = getenv("QUICKJS_DEBUG_ADDRESS") || getenv("QUICKJS_DEBUG_LISTEN_ADDRESS") ? 1 : -1;
++  return info->wanted_env > 0;
++}
++
+ void
+ js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
+   const char* early_reason = NULL;
+diff --git a/quickjs-debugger.h b/quickjs-debugger.h
+index 085d45a..ecce5eb 100644
+--- a/quickjs-debugger.h
++++ b/quickjs-debugger.h
+@@ -49,6 +49,8 @@ typedef struct JSDebuggerInfo {
+   JSContext* debugging_ctx;
+ 
+   int attempted_connect;
++  // the environment asks for a debugger: 0 not looked yet, 1 yes, -1 no
++  int wanted_env;
+   int attempted_wait;
+   int peek_ticks;
+   int should_peek;
+@@ -183,6 +185,8 @@ JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* c
+ // calls back into js_debugger_file_breakpoints.
+ // the frame only learns its pc at calls and throws; a stop needs it for eval
+ void js_debugger_set_pc(JSContext* ctx, const uint8_t* cur_pc);
++// whether a debugger is attached or asked for by the environment
++int js_debugger_wanted(JSContext* ctx);
+ // whether the current function is at the prologue of a module
+ int js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc);
+ int js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc);
+diff --git a/quickjs.c b/quickjs.c
+index 4de85c0..db437c1 100644
+--- a/quickjs.c
++++ b/quickjs.c
+@@ -33725,12 +33725,103 @@ static BOOL is_var_in_arg_scope(JSAtom var_name, JSVarKindEnum var_kind)
+             var_kind == JS_VAR_FUNCTION_NAME);
+ }
+ 
++/* put the variables of the enclosing function 'fd' visible at 'scope_level'
++   into the closure of 's', innermost scope first */
++static void add_parent_variables(JSContext *ctx, JSFunctionDef *s,
++                                 JSFunctionDef *fd, int scope_level)
++{
++    JSVarDef *vd;
++    int i, scope_idx;
++    BOOL is_arg_scope;
++
++    /* add lexical variables */
++    scope_idx = fd->scopes[scope_level].first;
++    while (scope_idx >= 0) {
++        vd = &fd->vars[scope_idx];
++        capture_var(fd, vd);
++        get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, scope_idx,
++                        vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind);
++        scope_idx = vd->scope_next;
++    }
++    is_arg_scope = (scope_idx == ARG_SCOPE_END);
++    if (!is_arg_scope) {
++        /* add unscoped variables */
++        /* XXX: propagate is_const and var_kind too ? */
++        for(i = 0; i < fd->arg_count; i++) {
++            vd = &fd->args[i];
++            if (vd->var_name != JS_ATOM_NULL) {
++                capture_var(fd, vd);
++                get_closure_var(ctx, s, fd,
++                                JS_CLOSURE_ARG, i, vd->var_name, FALSE,
++                                vd->is_lexical, JS_VAR_NORMAL);
++            }
++        }
++        for(i = 0; i < fd->var_count; i++) {
++            vd = &fd->vars[i];
++            /* do not close top level last result */
++            if (vd->scope_level == 0 &&
++                vd->var_name != JS_ATOM__ret_ &&
++                vd->var_name != JS_ATOM_NULL) {
++                capture_var(fd, vd);
++                get_closure_var(ctx, s, fd,
++                                JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
++                                vd->is_lexical, JS_VAR_NORMAL);
++            }
++        }
++    } else {
++        for(i = 0; i < fd->var_count; i++) {
++            vd = &fd->vars[i];
++            /* do not close top level last result */
++            if (vd->scope_level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
++                capture_var(fd, vd);
++                get_closure_var(ctx, s, fd,
++                                JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
++                                vd->is_lexical, JS_VAR_NORMAL);
++            }
++        }
++    }
++    if (fd->is_eval) {
++        int idx;
++        /* add direct eval variables (we are necessarily at the
++           top level). */
++        for (idx = 0; idx < fd->closure_var_count; idx++) {
++            JSClosureVar *cv = &fd->closure_var[idx];
++            /* Global variables are removed but module
++               definitions are kept. */
++            if (cv->closure_type != JS_CLOSURE_GLOBAL_REF &&
++                cv->closure_type != JS_CLOSURE_GLOBAL_DECL &&
++                cv->closure_type != JS_CLOSURE_GLOBAL) {
++                get_closure_var(ctx, s, fd,
++                                JS_CLOSURE_REF,
++                                idx, cv->var_name, cv->is_const,
++                                cv->is_lexical, cv->var_kind);
++            }
++        }
++    }
++}
++
++#ifdef QUICKJS_DEBUGGER
++/* a debugger may evaluate any name of the enclosing functions in a stopped
++   frame: keep their variables reachable, used by the function or not */
++static void js_debugger_capture_variables(JSContext *ctx, JSFunctionDef *s)
++{
++    JSFunctionDef *fd;
++    int scope_level;
++
++    for (fd = s; fd->parent;) {
++        scope_level = fd->parent_scope_level;
++        fd = fd->parent;
++        add_parent_variables(ctx, s, fd, scope_level);
++    }
++}
++#endif
++
+ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+ {
+     JSFunctionDef *fd;
+     JSVarDef *vd;
+-    int i, scope_level, scope_idx;
+-    BOOL has_arguments_binding, has_this_binding, is_arg_scope;
++    int i, scope_level;
++    BOOL has_arguments_binding, has_this_binding;
+ 
+     /* in non strict mode, variables are created in the caller's
+        environment object */
+@@ -33815,70 +33906,7 @@ static void add_eval_variables(JSContext *ctx, JSFunctionDef *s)
+         if (fd->is_func_expr && fd->func_name != JS_ATOM_NULL)
+             add_func_var(ctx, fd, fd->func_name);
+ 
+-        /* add lexical variables */
+-        scope_idx = fd->scopes[scope_level].first;
+-        while (scope_idx >= 0) {
+-            vd = &fd->vars[scope_idx];
+-            capture_var(fd, vd);
+-            get_closure_var(ctx, s, fd, JS_CLOSURE_LOCAL, scope_idx,
+-                            vd->var_name, vd->is_const, vd->is_lexical, vd->var_kind);
+-            scope_idx = vd->scope_next;
+-        }
+-        is_arg_scope = (scope_idx == ARG_SCOPE_END);
+-        if (!is_arg_scope) {
+-            /* add unscoped variables */
+-            /* XXX: propagate is_const and var_kind too ? */
+-            for(i = 0; i < fd->arg_count; i++) {
+-                vd = &fd->args[i];
+-                if (vd->var_name != JS_ATOM_NULL) {
+-                    capture_var(fd, vd);
+-                    get_closure_var(ctx, s, fd,
+-                                    JS_CLOSURE_ARG, i, vd->var_name, FALSE,
+-                                    vd->is_lexical, JS_VAR_NORMAL);
+-                }
+-            }
+-            for(i = 0; i < fd->var_count; i++) {
+-                vd = &fd->vars[i];
+-                /* do not close top level last result */
+-                if (vd->scope_level == 0 &&
+-                    vd->var_name != JS_ATOM__ret_ &&
+-                    vd->var_name != JS_ATOM_NULL) {
+-                    capture_var(fd, vd);
+-                    get_closure_var(ctx, s, fd,
+-                                    JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
+-                                    vd->is_lexical, JS_VAR_NORMAL);
+-                }
+-            }
+-        } else {
+-            for(i = 0; i < fd->var_count; i++) {
+-                vd = &fd->vars[i];
+-                /* do not close top level last result */
+-                if (vd->scope_level == 0 && is_var_in_arg_scope(vd->var_name, vd->var_kind)) {
+-                    capture_var(fd, vd);
+-                    get_closure_var(ctx, s, fd,
+-                                    JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
+-                                    vd->is_lexical, JS_VAR_NORMAL);
+-                }
+-            }
+-        }
+-        if (fd->is_eval) {
+-            int idx;
+-            /* add direct eval variables (we are necessarily at the
+-               top level). */
+-            for (idx = 0; idx < fd->closure_var_count; idx++) {
+-                JSClosureVar *cv = &fd->closure_var[idx];
+-                /* Global variables are removed but module
+-                   definitions are kept. */
+-                if (cv->closure_type != JS_CLOSURE_GLOBAL_REF &&
+-                    cv->closure_type != JS_CLOSURE_GLOBAL_DECL &&
+-                    cv->closure_type != JS_CLOSURE_GLOBAL) {
+-                    get_closure_var(ctx, s, fd,
+-                                    JS_CLOSURE_REF,
+-                                    idx, cv->var_name, cv->is_const,
+-                                    cv->is_lexical, cv->var_kind);
+-                }
+-            }
+-        }
++        add_parent_variables(ctx, s, fd, scope_level);
+     }
+ }
+ 
+@@ -36228,6 +36256,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+        other variable lookup is done. */
+     if (fd->has_eval_call)
+         add_eval_variables(ctx, fd);
++#ifdef QUICKJS_DEBUGGER
++    else if (js_debugger_wanted(ctx))
++        js_debugger_capture_variables(ctx, fd);
++#endif
+ 
+     /* add the module global variables in the closure */
+     if (fd->is_eval) {

@@ -1715,6 +1715,17 @@ js_debugger_watch_hit(JSDebuggerInfo* info, JSContext* ctx) {
 
 // in thread check request/response of pending commands.
 // todo: background thread that reads the socket.
+int
+js_debugger_wanted(JSContext* ctx) {
+  JSDebuggerInfo* info = js_debugger_info(JS_GetRuntime(ctx));
+
+  if(info->transport_close)
+    return 1;
+  if(!info->wanted_env)
+    info->wanted_env = getenv("QUICKJS_DEBUG_ADDRESS") || getenv("QUICKJS_DEBUG_LISTEN_ADDRESS") ? 1 : -1;
+  return info->wanted_env > 0;
+}
+
 void
 js_debugger_check(JSContext* ctx, const uint8_t* cur_pc) {
   const char* early_reason = NULL;

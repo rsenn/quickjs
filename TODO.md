@@ -53,5 +53,3 @@ The rules for this work are in `CLAUDE.md`.
 
 ## debugger: bugs logged in qjs-debugger's BUGS (one patch each, in this order; tests in qjs-debugger)
 
-- [ ] eval-enclosing-function-local: an enclosing function's variable that the stopped function does not use
-  is "not defined" to eval; keep the no-debugger performance

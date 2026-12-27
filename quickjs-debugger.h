@@ -49,6 +49,8 @@ typedef struct JSDebuggerInfo {
   JSContext* debugging_ctx;
 
   int attempted_connect;
+  // the environment asks for a debugger: 0 not looked yet, 1 yes, -1 no
+  int wanted_env;
   int attempted_wait;
   int peek_ticks;
   int should_peek;
@@ -183,6 +185,8 @@ JSDebuggerLocation js_debugger_current_location(JSContext* ctx, const uint8_t* c
 // calls back into js_debugger_file_breakpoints.
 // the frame only learns its pc at calls and throws; a stop needs it for eval
 void js_debugger_set_pc(JSContext* ctx, const uint8_t* cur_pc);
+// whether a debugger is attached or asked for by the environment
+int js_debugger_wanted(JSContext* ctx);
 // whether the current function is at the prologue of a module
 int js_debugger_in_prologue(JSContext* ctx, const uint8_t* cur_pc);
 int js_debugger_check_breakpoint(JSContext* ctx, uint32_t current_dirty, const uint8_t* cur_pc);
